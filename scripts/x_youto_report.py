@@ -52,6 +52,7 @@ COLOR_JA = {"red": "赤", "yellow": "黄", "green": "緑", "none": "無し"}
 _DONE_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[x\] done: .*?fetched=(\d+)")
 _RW_DONE_RE = re.compile(r"週次リサーチ完了: - (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})")
 _RW_TIME_RE = re.compile(r'time="(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})')
+_RW_PRE_COLLECT_FATAL = ("一時ディレクトリ作成失敗", "Docker 起動失敗")  # 集める前にしか出ない止まり（research_weekly_launchd.sh の fail）
 
 
 # ---- 読む ----
@@ -160,12 +161,30 @@ def research_weekly_state(log: Path) -> Dict[str, Any]:
         return {"last": None}
     runs: List[List[str]] = []
     cur: List[str] = []
+    # 回の区切り（ログに回の始まりの印が無い＝うまく終わった回は通知だけで行を残さない・2026-11-29 Codex 読み直し）:
+    #   ① FATAL の行でその回は終わる（台本が止まる）
+    #   ② 同じ回に 2 つ目の「=== Phase 2」が来たら次の回
+    #   ③ docker の time= の日付が、その回の日付と変わったら次の回
+    #   ④ 集める前にしか出ない FATAL（Docker 起動失敗など）は、前の回に付けず 1 つの回にする
+    #   台本（research_weekly_launchd.sh）は別の会話が直している最中なので、印を足さず読む側で分ける
+    def _day(ln: str) -> Optional[str]:
+        mm = _RW_TIME_RE.search(ln) or _RW_DONE_RE.search(ln)
+        return mm.group(1) if mm else None
+
+    cur_day: Optional[str] = None
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line.startswith("=== Phase 2"):
-            if cur:
-                runs.append(cur)
-            cur = []
+        has_p2 = any(x.startswith("=== Phase 2") for x in cur)
+        d = _day(line)
+        if cur and ((line.startswith("=== Phase 2") and has_p2)
+                    or (d and cur_day and d != cur_day)
+                    or (line.startswith("FATAL") and has_p2 and any(w in line for w in _RW_PRE_COLLECT_FATAL))):
+            runs.append(cur)
+            cur, cur_day = [], None
         cur.append(line)
+        cur_day = cur_day or d
+        if line.startswith("FATAL"):
+            runs.append(cur)
+            cur, cur_day = [], None
     if cur:
         runs.append(cur)
 

@@ -67,6 +67,7 @@ class DigestRecordTest(unittest.TestCase):
     def _run(self, fake):
         def wrapped(page, cluster, *a, **k):
             self.opened.append(cluster["cluster_id"])
+            m.LAST_CLUSTER.clear()  # 本物の collect_for_cluster と同じく 1 塊ごとに空にする
             return fake(page, cluster)
         with mock.patch.object(m, "collect_for_cluster", wrapped):
             try:
@@ -84,6 +85,17 @@ class DigestRecordTest(unittest.TestCase):
         self.assertEqual(row["status"], "partial")
         self.assertEqual(row["failed_targets"], ["c2"])
         self.assertEqual(row["yotei"], 3)
+
+    def test_cap_reached_and_scroll_cap_are_cut(self):
+        # 上限ちょうどで止めた・下へ送る回数の上限に届いた＝上限で切れた数に入れる（2026-11-29 Codex 読み直し）
+        def f(page, cl):
+            if cl["cluster_id"] == "c1":
+                m.LAST_CLUSTER["cap_reached"] = 1
+            if cl["cluster_id"] == "c2":
+                m.LAST_CLUSTER["scroll_cap"] = 1
+            return [{"url": "u"}]
+        self.assertEqual(self._run(f), 0)
+        self.assertEqual(self._row()["cut"], {"per_cluster_cap_reached": 1, "max_scrolls_per_query": 1})
 
     def test_wall_twice_trips_and_stops(self):
         def f(page, cl):

@@ -866,8 +866,9 @@ def main():
         print(f"出力: {args.out}")
         if args.checkpoint:
             print(f"チェックポイント: {args.checkpoint}")
-        # 新しく保存した件数。0 件は「画面に投稿が出た（全部既知）」か「結果なしの印」の時だけ本当に 0 件
-        zero_ok = True if LAST_RUN.get("tweets_seen") else (LAST_RUN.get("zero_confirmed") or None)
+        # 新しく保存した件数。本当に 0 件と書くのは「結果なしの印」を見た時だけ。
+        # 投稿が出たのに 0 件（全部既知・読めなかった）は不明の 0 件にする（2026-11-29 Codex 読み直し）
+        zero_ok = True if LAST_RUN.get("zero_confirmed") else None
         rec.ok("bookmarks", len(bookmarks), zero_confirmed=zero_ok)
         for name, n in (LAST_RUN.get("cut") or {}).items():
             rec.add_cut(name, int(n))

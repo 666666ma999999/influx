@@ -147,6 +147,22 @@ class ReportTest(unittest.TestCase):
         self.assertTrue(inv.startswith("- 🟡"))
         self.assertTrue(any("2026-11-28 の回で止まった（抽出結果 JSON が不正）" in x and "2026-11-21" in x for x in lines))
 
+    def test_research_weekly_split_runs(self):
+        # Phase 2 より前で止まった回（Docker の起動失敗）を前の回にくっつけない（2026-11-29 Codex 読み直し）
+        self.rw.write_text("=== Phase 2: Collect ===\n週次リサーチ完了: - 2026-11-21 09:30 JST: x\n"
+                           "警告: 合鍵\nFATAL: 週次停止: Docker 起動失敗\n")
+        st = m.research_weekly_state(self.rw)
+        self.assertEqual(st["last_ok"], "2026-11-21")
+        self.assertEqual(st["last"]["fatal"], "FATAL: 週次停止: Docker 起動失敗")
+        # 完了の行の後に FATAL が出た回は通った回に数えない・次の回の Phase 2 より前の行は次の回の頭
+        self.rw.write_text("=== Phase 2: Collect ===\n週次リサーチ完了: - 2026-11-21 09:30 JST: x\n"
+                           "FATAL: 週次停止: 抽出結果 JSON が不正\n"
+                           'time="2026-11-28T09:00:01+09:00" x\n=== Phase 2: Collect ===\n')
+        st = m.research_weekly_state(self.rw)
+        self.assertIsNone(st["last_ok"])
+        self.assertEqual(st["last"]["date"], "2026-11-28")
+        self.assertIsNone(st["last"]["fatal"])
+
     def test_research_weekly_missed_saturday(self):
         self.rw.write_text("=== Phase 2: Collect ===\n週次リサーチ完了: - 2026-11-21 09:30 JST: x\n")
         inv = next(x for x in self._build([])[0] if "投資の兆し" in x)

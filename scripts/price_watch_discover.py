@@ -126,7 +126,7 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
                 print(f"✗ ログイン壁で全体中断: {exc}", file=sys.stderr)
                 stats["login_wall"] = True
                 if REC is not None:
-                    REC.fail(f"{day} {q}", "ログイン壁")
+                    REC.fail(q, "ログイン壁")
                 # ホームを 1 回だけ開き直し、そこでも転送なら守りの札（企画 §9）
                 if guard.confirm_login_after_wall(page, SCRIPT, q, str(exc), is_wall=is_login_wall_url):
                     stats["guard"] = "login_redirect"
@@ -137,17 +137,17 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
                 stats["login_wall"] = True
                 stats["guard"] = exc.kind
                 if REC is not None:
-                    REC.fail(f"{day} {q}", str(exc))
+                    REC.fail(q, str(exc))
                 break
             except Exception as exc:  # noqa: BLE001  クエリ単位fail-soft
                 stats["errors"].append(f"{q}: {type(exc).__name__}")
                 if REC is not None:
-                    REC.fail(f"{day} {q}", f"{type(exc).__name__}: {str(exc)[:80]}")
+                    REC.fail(q, f"{type(exc).__name__}: {str(exc)[:80]}")
                 time.sleep(random.uniform(5.0, 10.0))
                 continue
             stats["per_query"][q] = len(rows)
             if REC is not None:
-                REC.ok(f"{day} {q}", len(rows), zero_confirmed=xs.LAST_QUERY["zero_confirmed"])
+                REC.ok(q, len(rows), zero_confirmed=xs.LAST_QUERY["zero_confirmed"])
                 if xs.LAST_QUERY["hit_cap"]:
                     REC.add_cut("per_query", 1)
             all_rows.extend(rows)
@@ -369,7 +369,7 @@ def run_day(day: str, seen_ids: set[str] | None = None) -> int:
     refined = llm_refine(candidates)
     if refined is None and REC is not None:
         # AI の読みを飛ばした回も失敗に数える（監査 ②-2: 毎回飛ばしたまま「成功」で終わっていた）
-        REC.fail(f"{day} llm", "AI の読みを飛ばした（ANTHROPIC_API_KEY が無い・失敗）")
+        REC.fail("llm", "AI の読みを飛ばした（ANTHROPIC_API_KEY が無い・失敗）")
     final = refined if refined is not None else candidates
     final = mark_first_seen(final, recorded_tokens(QUEUE_PATH, before_day=day))
     n_first = sum(1 for c in final if c.get("first_seen"))

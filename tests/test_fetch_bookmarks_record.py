@@ -1,7 +1,7 @@
 """毎朝のブックマーク（fetch_bookmarks.py）の 1 行の記録・守りの札・隠す指定の試し（P-ENV-335・2026-11-29）.
 
 偽の playwright で、
-  投稿が出た（全部既知）→ 終了 0・run・本当に 0 件
+  投稿が出た（全部既知）→ 終了 0・不明の 0 件（本当に 0 件は結果なしの印を見た時だけ・2026-11-29 Codex 読み直し）
   投稿が出ず結果なしの印も無い → 終了 0・partial（不明の 0 件）
   ログイン転送＋ホームでも転送 → 終了 20・守りの札
   警告の画面 → 終了 4・守りの札
@@ -120,11 +120,11 @@ class BookmarksRecordTest(unittest.TestCase):
             except SystemExit as e:
                 return e.code
 
-    def test_seen_all_known_is_true_zero(self):
+    def test_seen_all_known_is_unknown_zero(self):
         self.assertEqual(self._run(_Page()), 0)
         row = self._row()
-        self.assertEqual(row["status"], "run")
-        self.assertEqual(row["honto_zero"], 1)
+        self.assertEqual(row["fumei_zero"], 1)
+        self.assertEqual(row["honto_zero"], 0)
         self.assertEqual(row["script"], "fetch_bookmarks")
         self.assertEqual(row["youto"], 2)
 

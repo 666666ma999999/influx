@@ -363,12 +363,16 @@ def collect_for_cluster(
     for _ in range(MAX_SCROLLS_PER_QUERY):
         current_count = page.locator(TWEET_CARD_SELECTOR).count()
         if current_count >= max_per_cluster:
+            # 上限ちょうどで止めた＝その先は見ていない（何件あったかは分からないので 1 回と数える・2026-11-29 Codex 読み直し）
+            LAST_CLUSTER["cap_reached"] = 1
             break
         page.evaluate("window.scrollBy(0, window.innerHeight * 2)")
         new_count = _wait_for_new_cards(page, current_count)
         if new_count <= prev_seen and new_count <= current_count:
             break  # 新規ゼロで打ち切り
         prev_seen = current_count
+    else:
+        LAST_CLUSTER["scroll_cap"] = 1  # 下へ送る回数の上限に届いた＝続きが残っているかもしれない
 
     candidates = scrape_search_results_from_dom(page)
     seen_urls: set = set()
@@ -516,6 +520,10 @@ def main() -> int:
             rec.ok(cid, len(items), zero_confirmed=(LAST_CLUSTER.get("zero_confirmed") if not items else None))
             if LAST_CLUSTER.get("cut"):
                 rec.add_cut("per_cluster_cap", int(LAST_CLUSTER["cut"]))
+            elif LAST_CLUSTER.get("cap_reached"):
+                rec.add_cut("per_cluster_cap_reached", 1)
+            if LAST_CLUSTER.get("scroll_cap"):
+                rec.add_cut("max_scrolls_per_query", 1)
             print(f"    got {len(items)} candidates")
             rows.extend(items)
             per_cluster_counts[cid] = len(items)
