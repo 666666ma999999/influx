@@ -60,6 +60,17 @@ from bookmarks_keyword_digest_collect_browser import (  # 基盤部品を再利�
 )
 from grok_collect_twittora import DEFAULT_MIN_LIKES, DEFAULT_QUERIES  # クエリ正本を共有
 import normalize_master_posts  # syndication救済・翻訳/切断正規化を再利用（2026-07-26 Fix1/4）
+from collector import x_account_guard as guard  # @twittora_ を守る止め（P-ENV-335 §9・2026-11-29）
+from collector.x_run_record import RunRecord  # 全部の便の 1 行の記録（P-ENV-335 §6・2026-11-29）
+
+SCRIPT = "x_search_collect_twittora"
+# 終了コード（2026-11-29 P-ENV-335 監査 ②-1 の直し）: 0=全部打てた／1=1 本も打てなかった・落ちた
+# （包みの xbuzz_collect_run.sh が 1 回だけ打ち直す）／3=一部の検索が失敗（打ち直さない＝@twittora_ の
+# 検索を倍にしない）／4=ログイン壁・警告の画面で止めた（打ち直さない）／5=守りの札があって動かなかった
+EXIT_PARTIAL = 3
+EXIT_WALL = 4
+# 直前の collect_query の「本当に 0 件か」（画面の「結果なし」の印を見た時だけ True）
+LAST_QUERY = {"zero_confirmed": False, "hit_cap": False}
 
 JST = timezone(timedelta(hours=9))
 TWEET_CARD_SELECTOR = '[data-testid="tweet"]'
@@ -276,12 +287,20 @@ def collect_query(page, q: str, since: str, until: str, min_likes: int, per_quer
     url = build_buzz_search_url(q, since, until, min_likes, lang, tab)
     page.goto(url, wait_until="domcontentloaded", timeout=45_000)
     time.sleep(random.uniform(3.0, 5.0))
+    LAST_QUERY["zero_confirmed"] = False
+    LAST_QUERY["hit_cap"] = False
     if is_login_wall_url(page.url):
         raise LoginWallError(f"ログイン壁: {page.url}")
+    guard.check_page(page, SCRIPT)  # 警告・ロック・本人確認・CAPTCHA なら札を書いて XAccountDanger
     try:
         page.wait_for_selector(TWEET_CARD_SELECTOR, timeout=10_000)
     except Exception:
-        return []  # 0件（正常系）
+        # 0 件。画面の「結果なし」の印（emptyState）を見た時だけ「本当に 0 件」、ほかは「不明」（企画 §6）
+        try:
+            LAST_QUERY["zero_confirmed"] = page.locator('[data-testid="emptyState"]').count() > 0
+        except Exception:
+            LAST_QUERY["zero_confirmed"] = False
+        return []
     by_id: dict[str, dict] = {}
 
     def ingest():
@@ -312,6 +331,8 @@ def collect_query(page, q: str, since: str, until: str, min_likes: int, per_quer
         # 併走の効果とブロック傾向を本番データで検証できる。
         r["search_tabs"] = [tab]
     rows.sort(key=lambda r: r["likes"], reverse=True)
+    # 1 検索 8 件の上限に当たった（スクロールを打ち切った）印＝AI日報の「上限で切れた」（企画 §5・§6 の 4）
+    LAST_QUERY["hit_cap"] = len(by_id) >= per_query
     return rows[:per_query]
 
 
@@ -480,6 +501,10 @@ def main() -> int:
     wall_errors = 0
     deduped: list[dict] = []
     pw = browser = context = None
+    rec = RunRecord(SCRIPT, youto=2, michi="C", yotei=len(tasks))
+    rec.install_atexit()
+    guard.assert_not_stopped(SCRIPT, rec)  # 札があれば何もせず終わる（終了コード 5）
+    cap_hit_queries: list[str] = []
     try:
         cookies = fetch_bookmarks.load_cookies(args.profile)
         print("=== X Search Collect (@twittora_・login DOM v2) ===")
@@ -502,11 +527,26 @@ def main() -> int:
                 except LoginWallError as exc:
                     print(f"  ✗ {exc}", file=sys.stderr)
                     wall_errors += 1
-                    break  # 壁が出たら即停止（アカウント保護）
+                    rec.fail(label, "ログイン壁")
+                    # 壁が出たら即停止（アカウント保護）。ホームを 1 回だけ開き直し、そこでも転送なら守りの札（企画 §9）
+                    if guard.confirm_login_after_wall(page, SCRIPT, label, page.url, is_wall=is_login_wall_url):
+                        rec.guard = "login_redirect"
+                    break
+                except guard.XAccountDanger as exc:
+                    print(f"  ✗ {exc}", file=sys.stderr)
+                    wall_errors += 1
+                    rec.fail(label, str(exc))
+                    rec.guard = exc.kind
+                    break  # 警告・ロック・本人確認・CAPTCHA＝C の自動を全部止める（札は書いた）
                 except Exception as exc:
                     print(f"  ✗ {label} 失敗（スキップ）: {type(exc).__name__}: {str(exc)[:80]}", file=sys.stderr)
+                    # 失敗した検索も数える（2026-11-29 監査 ②-1: 11/9 は 109 検索すべて失敗で「0 件・成功」だった）
+                    rec.fail(label, f"{type(exc).__name__}: {str(exc)[:80]}")
                     time.sleep(random.uniform(5.0, 10.0))
                     continue
+                rec.ok(label, len(rows), zero_confirmed=LAST_QUERY["zero_confirmed"])
+                if LAST_QUERY["hit_cap"]:
+                    cap_hit_queries.append(label)
                 print(f"    got {len(rows)}")
                 all_rows.extend(rows)
                 if i < len(tasks) - 1:
@@ -549,6 +589,7 @@ def main() -> int:
                     refetched += 1
             if empties:
                 print(f"  空本文: {len(empties)} 件（個別再取得で {refetched} 件救済）")
+            rec.add_cut("refetch_cap", max(0, len(empties) - args.refetch_cap))
 
             # 2026-11-19: 一覧で切れた長い投稿を、いいねの多い順に投稿の画面で全文へ取り直す
             cut = sorted((r for r in deduped if r.get("content_truncated") and r["content"]),
@@ -563,6 +604,8 @@ def main() -> int:
                     filled += 1
             if cut:
                 print(f"  途中で切れた本文: {len(cut)} 件（全文に取り直し {filled} 件・残り {len(cut) - filled} 件は切れたまま）")
+            # 上限で黙って切れた分（監査 ②-4: 11/23 は 220 件のうち 200 件が切れたまま）
+            rec.add_cut("fulltext_cap", max(0, len(cut) - args.fulltext_cap))
 
             # Fix1/Fix4(2026-07-26): syndication API（無認証・cap は refetch-cap と別枠）で
             # DOM再取得後もなお空の行を救済（X Articles対応）し、DOM由来の本文の翻訳/切断も正規化
@@ -591,17 +634,31 @@ def main() -> int:
         # runlog に残す（「未実行」と区別する。個別クエリの失敗は上のtry/exceptで既に処理済み）。
         print(f"ERROR: 予期しないクラッシュ: {type(exc).__name__}: {str(exc)[:200]}", file=sys.stderr)
         append_runlog(out_dir, run_at, len(tasks), 0, 0, wall_errors, "crash", n_live_tasks)
-        return 1
+        rec.fail(None, f"crash: {type(exc).__name__}: {str(exc)[:80]}")
+        return rec.finish(1, "failed")
 
+    if cap_hit_queries:
+        rec.add_cut("per_query_hit_queries", len(cap_hit_queries))
+        rec.extra["per_query_hit"] = cap_hit_queries[:120]
     print(f"\nTotal: {len(all_rows)} fetched, {len(deduped)} unique")
+    rec.extra["fetched_before_dedupe"] = rec.toreta
+    rec.toreta = len(deduped)  # 取れた件数は重なりを除いた数
+    print(f"  記録: 予定 {len(tasks)}・打てた {rec.uteta}・失敗 {rec.fails}・本当に0件 {rec.honto_zero}・"
+          f"0件だが不明 {rec.fumei_zero}・上限で切れた {sum(rec.cut.values())} {rec.cut or ''}")
     if not deduped:
         if wall_errors:
-            print("ERROR: ログイン壁で停止。Cookie 更新（refresh-x-cookies）を確認", file=sys.stderr)
+            print("ERROR: ログイン壁・警告の画面で停止。Cookie 更新（refresh-x-cookies）を確認", file=sys.stderr)
             append_runlog(out_dir, run_at, len(tasks), 0, 0, wall_errors, "login_wall", n_live_tasks)
-            return 1
-        print("0件（窓内に閾値超えなし）。空ファイルは書かない")
-        append_runlog(out_dir, run_at, len(tasks), 0, 0, wall_errors, "empty", n_live_tasks)
-        return 0
+            return rec.finish(EXIT_WALL)
+        if rec.uteta == 0:
+            # 1 本も打てなかった（11/9 の 109 検索すべての住所引きの失敗）＝「0 件・成功」にしない
+            print(f"ERROR: {len(tasks)} 検索のうち 1 本も打てなかった（失敗 {rec.fails}）", file=sys.stderr)
+            append_runlog(out_dir, run_at, len(tasks), 0, 0, wall_errors, "all_failed", n_live_tasks)
+            return rec.finish(1)
+        print("0件（窓内に閾値超えなし）。空ファイルは書かない（前の日のファイルも上書きしない）")
+        append_runlog(out_dir, run_at, len(tasks), 0, 0, wall_errors,
+                      "partial_failed" if rec.fails else "empty", n_live_tasks)
+        return rec.finish(EXIT_PARTIAL if rec.fails else 0)
 
     # P1: 完全性セルフチェック
     valid = [r for r in deduped if r["content"]]
@@ -671,10 +728,12 @@ def main() -> int:
     md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"✓ {jsonl_path}\n✓ {md_path}")
     # Critical2 item9: 壁が出た後でも一部行を収集できたケースは"ok"と区別する（途中まで正常・途中から壁）
-    final_outcome = "partial_wall" if wall_errors else "ok"
+    final_outcome = "partial_wall" if wall_errors else ("partial_failed" if rec.fails else "ok")
     append_runlog(out_dir, run_at, len(tasks), len(deduped), len(quarantined), wall_errors,
                   final_outcome, n_live_tasks)
-    return 0
+    if wall_errors:
+        return rec.finish(EXIT_WALL)
+    return rec.finish(EXIT_PARTIAL if rec.fails else 0)
 
 
 if __name__ == "__main__":

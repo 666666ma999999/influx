@@ -38,13 +38,21 @@ sleep 20
 # 経緯の正本= make_article docs/x-operation/research/grok-web-search-precision-2026-08-11.md
 docker exec -e DISPLAY=:99 xstock-vnc python3 /app/scripts/x_search_collect_twittora.py --days 7 --live
 rc=$?
-if [ "$rc" -ne 0 ]; then
+# 打ち直すのは 1（1 本も打てなかった・落ちた）の時だけ（2026-11-29 P-ENV-335）。3=一部の検索が失敗・
+# 4=ログイン壁・警告の画面・5=守りの札 は打ち直さない（@twittora_ の検索を倍にしない・壁を 2 度踏まない）
+if [ "$rc" -eq 1 ]; then
   echo "収集 exit $rc → 60秒待って1回だけ再試行（ブラウザ即死の一過性対策）"
   sleep 60
   docker exec -e DISPLAY=:99 xstock-vnc python3 /app/scripts/x_search_collect_twittora.py --days 7 --live
   rc=$?
 fi
-[ "$rc" -ne 0 ] && notify "X収集 失敗: 収集スクリプトが exit $rc（再試行込み）"
+case "$rc" in
+  0) ;;
+  3) notify "X収集 一部失敗: 検索の一部が打てなかった（exit 3・打ち直さない・数は data/x_runs/run_log.jsonl）" ;;
+  4) notify "X収集 停止: ログイン壁か警告の画面（exit 4・打ち直さない）" ;;
+  5) notify "X収集 停止中: @twittora_ を守る札がある（exit 5・再開は scripts/x_guard.py）" ;;
+  *) notify "X収集 失敗: 収集スクリプトが exit $rc（再試行込み）" ;;
+esac
 TODAY=$(date +%Y-%m-%d)
 VAULT_RAW="$HOME/Documents/Obsidian Vault/.raw"
 SRC="$HOME/Desktop/biz/influx/output/grok_twittora/grok-twittora-$TODAY.jsonl"

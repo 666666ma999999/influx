@@ -30,6 +30,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tier3_posting.shared.cookie_crypto import load_cookies_or_raise  # noqa: E402
 from x_search_collect_twittora import parse_aria_metrics  # noqa: E402  # aria正確指標を再利用
+from bookmarks_keyword_digest_collect_browser import is_login_wall_url  # noqa: E402
+from collector import x_account_guard as guard  # noqa: E402  # @twittora_ を守る止め（P-ENV-335 §9）
+from collector.x_run_record import RunRecord  # noqa: E402  # 全部の便の 1 行の記録（P-ENV-335 §6）
 
 from playwright.sync_api import sync_playwright  # noqa: E402
 
@@ -37,6 +40,15 @@ APP = Path("/app") if Path("/app/scripts").exists() else Path(__file__).resolve(
 CONFIG = APP / "configs" / "x_watchlist.json"
 OUT_DIR = APP / "output" / "x_tracer"
 PROFILE = "/app/x_profiles/maaaki"
+SCRIPT = "x_watchlist_tracer"
+# 終了コード（2026-11-29 P-ENV-335 監査 ②-2）: 0=全員取れた／1=全員 0 件（包みが 1 回だけ打ち直す）／
+# 3=一部の人が失敗（打ち直さない・人ごとに続けて失敗した回数は AI日報が数える）／4=ログイン壁・警告の画面／5=守りの札
+EXIT_PARTIAL = 3
+EXIT_WALL = 4
+
+
+class _LoginWall(Exception):
+    pass
 
 _STATUS_RE = re.compile(r"/([A-Za-z0-9_]+)/status/(\d+)")
 
@@ -75,6 +87,9 @@ def scrape_profile(page, handle: str, max_posts: int) -> list[dict]:
     """プロフィールタイムライン先頭の投稿を最大 max_posts 件取得。fail-soft。"""
     rows: list[dict] = []
     page.goto(f"https://x.com/{handle}", wait_until="domcontentloaded", timeout=45_000)
+    guard.check_page(page, SCRIPT)  # 警告・ロック・本人確認・CAPTCHA なら札を書いて XAccountDanger
+    if is_login_wall_url(page.url):
+        raise _LoginWall(page.url)
     page.wait_for_selector("article", timeout=25_000)
     page.wait_for_timeout(1500)
     for art in page.locator("article").all()[: max_posts + 4]:  # pinned/RT ぶん余分に見る
@@ -218,8 +233,12 @@ def main() -> int:
     snap_f = OUT_DIR / f"tracer-{today}.jsonl"
     alert_f = OUT_DIR / f"alerts-{today}.jsonl"
 
+    rec = RunRecord(SCRIPT, youto=2, michi="C", yotei=len(cfg["handles"]))
+    rec.install_atexit()
+    guard.assert_not_stopped(SCRIPT, rec)
     history = load_recent_snapshots()
     cookies = load_cookies_or_raise(Path(PROFILE) / "cookies.json")
+    stopped = None
 
     all_rows: list[dict] = []
     all_alerts: list[dict] = []
@@ -234,13 +253,30 @@ def main() -> int:
             handle, lane = h["handle"], h.get("lane", "en")
             try:
                 rows = scrape_profile(page, handle, cfg.get("max_posts_per_handle", 10))
+                guard.note_target(SCRIPT, handle, False)
                 fill_full_text(page, rows, history, budget)
                 own = [r for r in rows if not r["is_repost"]]
                 all_alerts.extend(detect(rows, history, cfg, lane))
                 all_rows.extend(rows)
+                # 0 件の人は「不明」（プロフィールの画面に「投稿なし」の印を見ていない）
+                rec.ok(handle, len(own), zero_confirmed=False)
                 print(f"[{handle}] {len(own)}件（+repost {len(rows)-len(own)}）")
+            except guard.XAccountDanger as e:
+                failed.append(handle)
+                rec.fail(handle, str(e))
+                rec.guard = stopped = e.kind
+                print(f"[{handle}] STOP: {e}", file=sys.stderr)
+                break  # C の自動を全部止める（札は書いた）
+            except _LoginWall as e:
+                failed.append(handle)
+                rec.fail(handle, "ログイン画面への転送")
+                print(f"[{handle}] FAIL: ログイン画面への転送 {str(e)[:80]}", file=sys.stderr)
+                if guard.note_target(SCRIPT, handle, True, str(e)):  # 続く人でも戻らない＝札を書いた
+                    rec.guard = stopped = "login_redirect"
+                    break
             except Exception as e:  # per-handle fail-soft
                 failed.append(handle)
+                rec.fail(handle, f"{type(e).__name__}: {str(e)[:80]}")
                 print(f"[{handle}] FAIL: {type(e).__name__}: {str(e)[:80]}", file=sys.stderr)
         browser.close()
 
@@ -255,13 +291,21 @@ def main() -> int:
     n_series = sum(1 for r in all_rows if not r["is_repost"] and history.get(r["tweet_id"]))
     n_cut = sum(1 for r in all_rows if not r["is_repost"] and r.get("text_truncated"))
     print(f"--- 本文: 途中で切れたまま={n_cut}（全文に差し替え済みは text_full=True）")
+    rec.add_cut("fulltext_budget", n_cut)  # 1 回の巡回で全文を開くのは max_full_text_fetch 件まで（監査 ②-4）
+    rec.extra["metrics_missing_rows"] = sum(1 for r in all_rows if r.get("metrics_missing"))
     print(f"--- self-check: rows={len(all_rows)} 時系列2点目以降={n_series} "
           f"alerts={len(all_alerts)} failed_handles={failed or 'なし'}")
     # 全滅のみ失敗扱い（0件偽装の再発防止・grok収集の教訓）
+    if stopped:
+        return rec.finish(EXIT_WALL)
     if not all_rows:
         print("ERROR: 全ハンドル取得0件", file=sys.stderr)
-        return 1
-    return 0
+        return rec.finish(1)
+    if failed:
+        # 一部の人の失敗も知らせる（2026-11-29 監査 ②-2: 1stegon_ai は 398 行すべて失敗でも知らせ無しだった）
+        print(f"WARNING: {len(failed)} 人が失敗: {', '.join(failed)}", file=sys.stderr)
+        return rec.finish(EXIT_PARTIAL)
+    return rec.finish(0)
 
 
 if __name__ == "__main__":
