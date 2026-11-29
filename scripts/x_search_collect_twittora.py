@@ -297,7 +297,8 @@ def collect_query(page, q: str, since: str, until: str, min_likes: int, per_quer
     except Exception:
         # 0 件。画面の「結果なし」の印（emptyState）を見た時だけ「本当に 0 件」、ほかは「不明」（企画 §6）
         try:
-            LAST_QUERY["zero_confirmed"] = page.locator('[data-testid="emptyState"]').count() > 0
+            LAST_QUERY["zero_confirmed"] = page.locator(
+                '[data-testid="empty_state_header_text"], [data-testid="emptyState"]').count() > 0
         except Exception:
             LAST_QUERY["zero_confirmed"] = False
         return []

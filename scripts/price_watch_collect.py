@@ -44,6 +44,10 @@ from bookmarks_keyword_digest_collect_browser import (  # noqa: E402  共有部�
     _wait_for_new_cards,
 )
 
+from collector import x_account_guard as guard  # noqa: E402  @twittora_ を守る止め（P-ENV-335 §9）
+from collector.x_run_record import RunRecord  # noqa: E402  全部の便の 1 行の記録（P-ENV-335 §6）
+
+SCRIPT = "price_watch_collect"
 DEFAULT_CONFIG = APP / "configs/x_price_watch.json"
 DEFAULT_LEDGER = APP / "data/x_price_watch/ledger.jsonl"
 DEFAULT_TEXTS_DIR = APP / "data/x_price_watch/texts"
@@ -148,6 +152,7 @@ def collect_query(page, url: str, max_scrolls: int, cap_posts: int,
     time.sleep(random.uniform(*goto_wait))
     if is_login_wall_url(page.url):
         raise LoginWallError(page.url)
+    guard.check_page(page, SCRIPT)  # 警告・ロック・本人確認・CAPTCHA なら札（相場の 55 語も止める＝企画 §9）
 
     ids: set[str] = set()
     posts: dict[str, dict] = {}  # {status_id: {text, posted_at}}（count には使わない・best-effort）
@@ -236,6 +241,11 @@ def main() -> int:
         raw = f"{entry['id']}|{entry['q']}|{entry.get('min_faves', 0)}"
         return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
+    # 1 行の記録の target は設定の名前（x_price_watch＝相場の毎晩／sedori_trend＝せどりの語）
+    rec = RunRecord(SCRIPT, youto=4, michi="C", yotei=len(entries), target=args.config.stem)
+    rec.extra["day"] = day
+    rec.install_atexit()
+    guard.assert_not_stopped(SCRIPT, rec)
     handle = log_identity(args.profile)
     cookies = fetch_bookmarks.load_cookies(str(args.profile))
     print(f"[run] day={day} queries={len(entries)} config_version={config['version']}")
@@ -280,10 +290,24 @@ def main() -> int:
                              "status": "login_wall", "samples": [],
                              "elapsed_sec": round(time.time() - started, 1)})
                 wall_hit = True
+                rec.fail(entry["id"], "ログイン壁")
+                # ホームを 1 回だけ開き直し、そこでも転送なら守りの札（企画 §9）
+                if guard.confirm_login_after_wall(page, SCRIPT, entry["id"], str(exc), is_wall=is_login_wall_url):
+                    rec.guard = "login_redirect"
+                break
+            except guard.XAccountDanger as exc:
+                print(f"[stop] {entry['id']}: {exc} — C の自動を全部止める（札を書いた）")
+                rows.append({**base, "count": None, "censored": False, "scrolls": 0,
+                             "status": "blocked", "samples": [],
+                             "elapsed_sec": round(time.time() - started, 1)})
+                wall_hit = True
+                rec.fail(entry["id"], str(exc))
+                rec.guard = exc.kind
                 break
             except PlaywrightError as exc:
                 status = "blocked" if any(m in str(exc) for m in _BLOCK_MARKERS) else "crash"
                 print(f"[{status}] {entry['id']}: {str(exc)[:140]}")
+                rec.fail(entry["id"], f"{status}: {str(exc)[:80]}")
                 rows.append({**base, "count": None, "censored": False, "scrolls": 0,
                              "status": status, "samples": [],
                              "elapsed_sec": round(time.time() - started, 1)})
@@ -296,6 +320,12 @@ def main() -> int:
                               "text": po["text"], "posted_at": po.get("posted_at"),
                               "run_at": run_at})
             rows.append({**base, **result, "elapsed_sec": round(time.time() - started, 1)})
+            if result["status"] == "suspect_zero":
+                rec.ok(entry["id"], 0, zero_confirmed=False)  # 「結果なし」の印が無い 0 件＝不明
+            else:
+                rec.ok(entry["id"], result["count"] or 0, zero_confirmed=True)
+            if result.get("censored"):
+                rec.add_cut("cap_posts_or_scrolls", 1)  # 件数か回数の上限で打ち切った語の数（AI日報の「上限で切れた」）
             print(f"[{i + 1}/{len(entries)}] {entry['id']}: count={result['count']} "
                   f"censored={result['censored']} status={result['status']}")
             if i + 1 < len(entries):
@@ -322,7 +352,8 @@ def main() -> int:
     # ok率80%未満は失敗扱い（部分的大障害を「成功」で握りつぶさない・Codexレビュー CONFIRMED-6。
     # ランナー側の有界再試行(1回)につながる）
     threshold = max(1, int(0.8 * len(entries)))
-    return 0 if ok_rows >= threshold else 1
+    rc = 0 if ok_rows >= threshold else 1
+    return rec.finish(rc)
 
 
 if __name__ == "__main__":

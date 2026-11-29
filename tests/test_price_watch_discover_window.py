@@ -58,6 +58,17 @@ class RecordedDays(unittest.TestCase):
 
 
 class MainWindowLoop(unittest.TestCase):
+    def setUp(self):
+        # main は便の 1 行の記録と守りの札を見る（2026-11-29 P-ENV-335）＝本物の data/ を汚さないよう一時フォルダへ
+        self._tmp = tempfile.TemporaryDirectory()
+        self._env = mock.patch.dict("os.environ", {"X_RUN_LOG": f"{self._tmp.name}/run_log.jsonl",
+                                                   "X_GUARD_DIR": f"{self._tmp.name}/guard"})
+        self._env.start()
+
+    def tearDown(self):
+        self._env.stop()
+        self._tmp.cleanup()
+
     def _run(self, argv, recorded):
         ran: list[str] = []
         with mock.patch.object(sys, "argv", ["x", *argv]), \

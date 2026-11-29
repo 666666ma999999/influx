@@ -31,10 +31,13 @@ sys.path.insert(0, str(APP / "scripts"))
 
 import fetch_bookmarks  # noqa: E402  Canonical cookie loader
 import x_search_collect_twittora as xs  # noqa: E402  Canonical 検索収集
+from collector import x_account_guard as guard  # noqa: E402  @twittora_ を守る止め（P-ENV-335 §9）
+from collector.x_run_record import RunRecord  # noqa: E402  全部の便の 1 行の記録（P-ENV-335 §6）
 from bookmarks_keyword_common import append_event  # noqa: E402  Canonical 台帳append
 from bookmarks_keyword_digest_collect_browser import (  # noqa: E402
     LoginWallError,
     build_context_kwargs,
+    is_login_wall_url,
 )
 
 # 入口語（主題を含まない汎用語＝固定クエリには足さず発見器の入口にだけ足す・P-INF-22 裁定 2026-10-03 Q1=a）
@@ -53,6 +56,11 @@ PROFILE = APP / "x_profiles/maaaki"
 QUEUE_PATH = APP / "data/x_price_watch/discovery_queue.jsonl"
 UNIVERSE_MD = APP / "docs/price-watch-universe.md"
 CANDIDATE_CAP = 20
+SCRIPT = "price_watch_discover"
+# この回の 1 行の記録（main が作る。run_day を単独で呼ぶ試しでは None＝数えない）
+REC: RunRecord | None = None
+# 直前の extract_candidates が上限 CANDIDATE_CAP の前に持っていた候補の数（上限で切れた数を出すため）
+LAST_CAND_TOTAL = {"n": 0}
 
 # 候補トークン: カタカナ3+ / 型番風ASCII(数字含む3+) / 漢字3+
 TOKEN_RE = re.compile(
@@ -115,12 +123,31 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
             except LoginWallError as exc:
                 print(f"✗ ログイン壁で全体中断: {exc}", file=sys.stderr)
                 stats["login_wall"] = True
+                if REC is not None:
+                    REC.fail(f"{day} {q}", "ログイン壁")
+                # ホームを 1 回だけ開き直し、そこでも転送なら守りの札（企画 §9）
+                if guard.confirm_login_after_wall(page, SCRIPT, q, str(exc), is_wall=is_login_wall_url):
+                    stats["guard"] = "login_redirect"
+                break
+            except guard.XAccountDanger as exc:
+                # 警告・ロック・本人確認・CAPTCHA＝C の自動を全部止める（札は collect_query が書いた）
+                print(f"✗ {exc} — C の自動を全部止める", file=sys.stderr)
+                stats["login_wall"] = True
+                stats["guard"] = exc.kind
+                if REC is not None:
+                    REC.fail(f"{day} {q}", str(exc))
                 break
             except Exception as exc:  # noqa: BLE001  クエリ単位fail-soft
                 stats["errors"].append(f"{q}: {type(exc).__name__}")
+                if REC is not None:
+                    REC.fail(f"{day} {q}", f"{type(exc).__name__}: {str(exc)[:80]}")
                 time.sleep(random.uniform(5.0, 10.0))
                 continue
             stats["per_query"][q] = len(rows)
+            if REC is not None:
+                REC.ok(f"{day} {q}", len(rows), zero_confirmed=xs.LAST_QUERY["zero_confirmed"])
+                if xs.LAST_QUERY["hit_cap"]:
+                    REC.add_cut("per_query", 1)
             all_rows.extend(rows)
             if i < len(DISCOVER_QUERIES) - 1:
                 time.sleep(random.uniform(20.0, 40.0))
@@ -199,6 +226,7 @@ def extract_candidates(posts: list[dict], known: set[str]) -> list[dict]:
     candidates.sort(key=lambda c: (-c["score"], -c["authors"], -c["likes_sum"]))
     if n_market_skipped:
         print(f"[filter] 株式相場の実況投稿を {n_market_skipped} 件除外")
+    LAST_CAND_TOTAL["n"] = len(candidates)
     return candidates[:CANDIDATE_CAP]
 
 
@@ -329,7 +357,13 @@ def run_day(day: str, seen_ids: set[str] | None = None) -> int:
 
     known = load_known_vocab()
     candidates = extract_candidates(posts, known)
+    if REC is not None:
+        # 候補の上限 20 で切れた数（監査 ②-4: 55 回中 52 回が 20 件に張り付き）
+        REC.add_cut("candidate_cap", max(0, LAST_CAND_TOTAL["n"] - CANDIDATE_CAP))
     refined = llm_refine(candidates)
+    if refined is None and REC is not None:
+        # AI の読みを飛ばした回も失敗に数える（監査 ②-2: 毎回飛ばしたまま「成功」で終わっていた）
+        REC.fail(f"{day} llm", "AI の読みを飛ばした（ANTHROPIC_API_KEY が無い・失敗）")
     final = refined if refined is not None else candidates
     final = mark_first_seen(final, recorded_tokens(QUEUE_PATH, before_day=day))
     n_first = sum(1 for c in final if c.get("first_seen"))
@@ -360,6 +394,10 @@ def main() -> int:
     days = window_days(end_day, max(1, args.days))
     skip = set() if args.force else recorded_days(QUEUE_PATH)
 
+    global REC
+    REC = RunRecord(SCRIPT, youto=4, michi="C", yotei=(len(days) - len(set(days) & skip)) * len(DISCOVER_QUERIES))
+    REC.install_atexit()
+    guard.assert_not_stopped(SCRIPT, REC)
     rc = 0
     ran = 0
     seen_ids: set[str] = set()
@@ -374,10 +412,14 @@ def main() -> int:
             r = run_day(day, seen_ids)
         except LoginWallError as exc:
             print(f"✗ ログイン壁で以降の日を中断: {exc}", file=sys.stderr)
-            return 1
+            return REC.finish(1)
         rc = max(rc, r)
+        if guard.read_stop() is not None:
+            print("✗ 守りの札が書かれたので以降の日を中断", file=sys.stderr)
+            REC.guard = (guard.read_stop() or {}).get("kind")
+            return REC.finish(1)
     print(f"[window] days={len(days)} ran={ran} skipped={len(days) - ran} rc={rc}")
-    return rc
+    return REC.finish(rc)
 
 
 if __name__ == "__main__":
