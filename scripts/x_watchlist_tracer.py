@@ -94,52 +94,72 @@ def scrape_profile(page, handle: str, max_posts: int) -> list[dict]:
     page.wait_for_timeout(1500)
     for art in page.locator("article").all()[: max_posts + 4]:  # pinned/RT ぶん余分に見る
         try:
-            link = art.locator('a[href*="/status/"]').first
-            m = _STATUS_RE.search(link.get_attribute("href") or "")
-            if not m:
-                continue
-            author, tweet_id = m.group(1), m.group(2)
-            # socialContext = 「リポスト」「固定」等のバッジ。他人の投稿の再掲は追跡対象外
-            ctx = ""
-            sc = art.locator('[data-testid="socialContext"]')
-            if sc.count():
-                ctx = (sc.first.inner_text() or "").strip()
-            is_repost = author.lower() != handle.lower()
-            posted_at = None
-            t = art.locator("time").first
-            if t.count():
-                posted_at = t.get_attribute("datetime")
-            text = ""
-            # 長い投稿は一覧の画面で途中までしか出ない（「さらに表示」の印がある）。
-            # 印を記録し、後で投稿の画面を開いて全文に差し替える（fill_full_text・2026-11-19）
-            truncated = art.locator('[data-testid="tweet-text-show-more-link"]').count() > 0
-            tt = art.locator('[data-testid="tweetText"]')
-            if tt.count():
-                # U+2028/U+2029 は json.dumps が素通しし splitlines() を割る → 無害化
-                text = tt.first.inner_text().replace("\u2028", " ").replace("\u2029", " ")
-            aria = None
-            grp = art.locator('[role="group"]').last
-            if grp.count():
-                aria = grp.get_attribute("aria-label")
-            met = parse_aria_metrics(aria)
-            rows.append({
-                "tweet_id": tweet_id,
-                "handle": handle,
-                "author": author,
-                "url": f"https://x.com/{author}/status/{tweet_id}",
-                "posted_at": posted_at,
-                "text": text or "",
-                "text_truncated": truncated,
-                "is_repost": is_repost,
-                "social_context": ctx[:40],
-                **met,
-                "scraped_at": now_iso(),
-            })
-            if len([r for r in rows if not r["is_repost"]]) >= max_posts:
-                break
+            card = parse_article(art)
         except Exception:
             continue
+        if not card:
+            continue
+        rows.append({
+            "tweet_id": card["tweet_id"],
+            "handle": handle,
+            "author": card["author"],
+            "url": card["url"],
+            "posted_at": card["posted_at"],
+            "text": card["text"],
+            "text_truncated": card["text_truncated"],
+            # 他人の投稿の再掲は追跡対象外
+            "is_repost": card["author"].lower() != handle.lower(),
+            "social_context": card["social_context"],
+            **card["metrics"],
+            "scraped_at": card["scraped_at"],
+        })
+        if len([r for r in rows if not r["is_repost"]]) >= max_posts:
+            break
     return rows
+
+
+def parse_article(art) -> dict | None:
+    """投稿のカード 1 枚（article）を読む。番号が取れなければ None.
+
+    30 人の見回りと非公開リストの読み（x_list_reader.py）が同じ読み方を使う（2026-11-29 切り出し）。
+    """
+    link = art.locator('a[href*="/status/"]').first
+    m = _STATUS_RE.search(link.get_attribute("href") or "")
+    if not m:
+        return None
+    author, tweet_id = m.group(1), m.group(2)
+    # socialContext = 「リポスト」「固定」等のバッジ
+    ctx = ""
+    sc = art.locator('[data-testid="socialContext"]')
+    if sc.count():
+        ctx = (sc.first.inner_text() or "").strip()
+    posted_at = None
+    t = art.locator("time").first
+    if t.count():
+        posted_at = t.get_attribute("datetime")
+    text = ""
+    # 長い投稿は一覧の画面で途中までしか出ない（「さらに表示」の印がある）。
+    # 印を記録し、後で投稿の画面を開いて全文に差し替える（fill_full_text・2026-11-19）
+    truncated = art.locator('[data-testid="tweet-text-show-more-link"]').count() > 0
+    tt = art.locator('[data-testid="tweetText"]')
+    if tt.count():
+        # U+2028/U+2029 は json.dumps が素通しし splitlines() を割る → 無害化
+        text = tt.first.inner_text().replace("\u2028", " ").replace("\u2029", " ")
+    aria = None
+    grp = art.locator('[role="group"]').last
+    if grp.count():
+        aria = grp.get_attribute("aria-label")
+    return {
+        "tweet_id": tweet_id,
+        "author": author,
+        "url": f"https://x.com/{author}/status/{tweet_id}",
+        "posted_at": posted_at,
+        "text": text or "",
+        "text_truncated": truncated,
+        "social_context": ctx[:40],
+        "metrics": parse_aria_metrics(aria),
+        "scraped_at": now_iso(),
+    }
 
 
 def fill_full_text(page, rows: list[dict], history: dict, budget: list[int]) -> None:

@@ -7,6 +7,15 @@
     "4": "相場の兆し",
     "5": "投資の兆し"
   },
+  "furi_hazushi": {
+    "_doc": "隠す指定（--disable-blink-features=AutomationControlled）を外す順と回数（企画 §9・2026-11-29 案 2）。日数では数えず、外した便が status run か partial で決まった回数を終えたら次へ進む。数えるのは data/x_runs/run_log.jsonl の since 以後の行（x_youto_report.py）。次の便を外すのは AI（回数がそろった日の会話で）。警告・ロックの札が立ったら止めて、外した便を AI日報に出す",
+    "order": [
+      {"id": "A4", "script": "fetch_bookmarks", "need_runs": 7, "since": "2026-11-29", "note": "A3（同じ台本の --persistent の枝・定期では動かない）も同じ日に外した"},
+      {"id": "A5", "script": "price_watch_discover", "need_runs": 4, "since": null},
+      {"id": "A1", "script": "x_search_collect_twittora", "need_runs": 2, "since": null},
+      {"id": "A2", "script": "bookmarks_keyword_digest_collect_browser", "need_runs": 2, "since": null}
+    ]
+  },
   "jobs": [
     {"job": "com.masa.xbuzz-buzz-collect", "youto": 2, "michi": "C", "name": "週 1 のバズ集め（109 検索）",
      "times": [{"weekday": 1, "hour": 20, "minute": 30}], "grace_min": 240,

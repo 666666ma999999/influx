@@ -38,10 +38,9 @@ from typing import Any, Optional
 
 SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result?id={}&lang=ja&token=a"
 FXTWITTER_URL = "https://api.fxtwitter.com/i/status/{}"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-)
+# 名乗りは台本の名前（2026-11-29 P-ENV-335 案 2・ふり B4）。ブラウザのふりはしない。
+# 断られた（403 か空）時もブラウザの名乗りには戻さない（企画 §9）。ヘッダーは ASCII だけ
+USER_AGENT = "x_metrics_lib.py/1.0 (personal research script; P-ENV-335)"
 STATUS_RE = re.compile(r"/status/(\d+)")
 MAX_RETRIES = 3
 BACKOFF_BASE = 2

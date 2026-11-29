@@ -42,10 +42,9 @@ OUTPUT_DIR = MASTERS_DIR / "normalized"
 COMPLETENESS_PATH = OUTPUT_DIR / "_completeness.json"
 
 SYNDICATION_URL = "https://cdn.syndication.twimg.com/tweet-result?id={tweet_id}&lang=ja&token=a"
-USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
-)
+# 名乗りは台本の名前（2026-11-29 P-ENV-335 案 2・ふり B5）。ブラウザのふりはしない。
+# 断られた（403 か空）時もブラウザの名乗りには戻さない（企画 §9）。ヘッダーは ASCII だけ
+USER_AGENT = "normalize_master_posts.py/1.0 (personal research script; P-ENV-335)"
 REQUEST_INTERVAL_SECONDS = 0.8
 MAX_RETRIES = 3
 RETRY_BACKOFF_BASE_SECONDS = 2
