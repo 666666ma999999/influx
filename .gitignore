@@ -104,3 +104,7 @@ data/flea_panel/snapshots/
 
 # 実行時ロック（short_forward_runner 等の二重起動防止・中身なし）
 data/paper_trades/*.lock
+
+# X の便の 1 行の記録と守りの札（P-ENV-335・2026-11-29）＝毎日増える状態のファイルなので追わない
+data/x_runs/
+data/x_guard/
