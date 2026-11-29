@@ -57,6 +57,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))  # collectorパッケージ(project root)用
 import bookmarks_keyword_digest_collect as digest_collect  # noqa: E402 (pureヘルパー再利用)
 import fetch_bookmarks  # noqa: E402 (load_cookies()・非persistent context設定を再利用。playwright非依存)
+from collector import x_account_guard as guard  # noqa: E402  守りの札（2026-11-29 P-ENV-335 §9）
+from collector.x_run_record import RunRecord  # noqa: E402  便の 1 行の記録（同 §6）
+
+SCRIPT = "bookmarks_keyword_digest_collect_browser"
+EXIT_WALL = 4  # 警告の画面か、続く 2 つでログイン転送が出て札を書いた（ほかの台本と同じ番号）
+# 直前の 1 クラスタの様子（0 件が本当の 0 件か・1 クラスタの上限で切れたか）を記録に渡す
+LAST_CLUSTER: dict = {}
 
 # fetch_bookmarks.pyの非persistent contextと同じUA文字列（cookie発行時のブラウザ実体に
 # 揃えることでフィンガープリント不一致による弾かれを避ける。値を変える場合は
@@ -327,8 +334,11 @@ def collect_for_cluster(
         raise ValueError(f"cluster {cid!r} has no queries (q なし)")
 
     url = build_search_url(q, days)
+    LAST_CLUSTER.clear()
     page.goto(url, wait_until="domcontentloaded", timeout=30000)
     time.sleep(random.uniform(3.0, 5.0))
+    # 警告・ロック・本人確認・CAPTCHA の画面なら札を書いて XAccountDanger
+    guard.check_page(page, SCRIPT)
 
     if debug and inbox is not None:
         _debug_snapshot(page, inbox, cid, "after_goto")
@@ -341,6 +351,12 @@ def collect_for_cluster(
     except Exception:
         if debug and inbox is not None:
             _debug_snapshot(page, inbox, cid, "wait_timeout")
+        # 「本当に 0 件」は結果なしの印を見た時だけ。ほかは不明の 0 件として記録に出す
+        try:
+            LAST_CLUSTER["zero_confirmed"] = bool(page.locator('[data-testid="empty_state_header_text"]').count()
+                                                  or page.locator('[data-testid="emptyState"]').count())
+        except Exception:  # noqa: BLE001
+            LAST_CLUSTER["zero_confirmed"] = False
         return []  # 検索結果0件（ログイン壁は上でraise済み）
 
     prev_seen = 0
@@ -361,6 +377,8 @@ def collect_for_cluster(
         if c["url"] and c["url"] not in seen_urls:
             seen_urls.add(c["url"])
             deduped.append(c)
+    if len(deduped) > max_per_cluster:
+        LAST_CLUSTER["cut"] = len(deduped) - max_per_cluster
 
     return [
         digest_collect.normalize_item(c, cid, query_id)
@@ -395,6 +413,11 @@ def parse_args():
 def main() -> int:
     args = parse_args()
 
+    # 便の 1 行の記録（data/x_runs/run_log.jsonl）と守りの札（札があれば X を開かずに終了 5）
+    rec = RunRecord(SCRIPT, youto=2)
+    guard.assert_not_stopped(SCRIPT, rec)
+    rec.install_atexit()
+
     inbox = Path(args.inbox)
     run_id = args.run_id or uuid.uuid4().hex
 
@@ -402,7 +425,8 @@ def main() -> int:
         snapshot = digest_collect.load_latest_snapshot(inbox)
     except FileNotFoundError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
+        rec.fail(None, "no_snapshot")
+        return rec.finish(1)
 
     from collector.exceptions import CookieExpiredError
 
@@ -410,11 +434,13 @@ def main() -> int:
         cookies = fetch_bookmarks.load_cookies(args.profile)
     except CookieExpiredError as exc:
         print(f"ERROR: Cookie期限切れ: {exc}", file=sys.stderr)
-        return 20
+        rec.fail(None, "cookie_missing")
+        return rec.finish(20)
 
     active_clusters = snapshot.get("active_clusters", [])
     if args.max_clusters is not None:
         active_clusters = active_clusters[: args.max_clusters]
+    rec.yotei = len(active_clusters)
     print(f"=== bookmarks_keyword_digest_collect_browser run_id={run_id} ===")
     print(f"active_clusters: {len(active_clusters)}, days: {args.days}, max_per_cluster: {args.max_per_cluster}")
 
@@ -451,6 +477,7 @@ def main() -> int:
             if runtime_exceeded():
                 print(f"  ⏱ 最大実行時間({args.max_runtime_min}分)到達。以降のクラスタをスキップ: {cluster.get('name', cid)!r}")
                 per_cluster_counts[cid] = 0
+                rec.add_cut("max_runtime_clusters", 1)
                 continue
 
             print(f"  → collecting: {cluster.get('name', cid)!r}")
@@ -459,12 +486,36 @@ def main() -> int:
                     page, cluster, args.days, args.max_per_cluster,
                     debug=args.debug, inbox=inbox,
                 )
+            except guard.XAccountDanger as exc:
+                # 警告の画面（札は書いた）＝ここで止める。残りのクラスタは開かない
+                print(f"    ✗ X の警告の画面（{exc.kind}）。@twittora_ の自動を止めました", file=sys.stderr)
+                errors.append({"cluster_id": cid, "error": f"guard_{exc.kind}"})
+                per_cluster_counts[cid] = 0
+                rec.fail(cid, f"guard_{exc.kind}")
+                rec.guard = exc.kind
+                break
+            except LoginWallError as exc:
+                print(f"    ✗ 失敗: {exc}", file=sys.stderr)
+                errors.append({"cluster_id": cid, "error": str(exc)})
+                per_cluster_counts[cid] = 0
+                rec.fail(cid, "login_wall")
+                # 3 時間の内に続けて 2 つ転送されたら札（1 つだけなら次のクラスタで回復を見る）
+                if guard.note_target(SCRIPT, cid, True, page.url):
+                    rec.guard = "login_redirect"
+                    print("    ✗ 続けてログイン画面へ転送。@twittora_ の自動を止めました", file=sys.stderr)
+                    break
+                continue
             except Exception as exc:
                 print(f"    ✗ 失敗: {exc}", file=sys.stderr)
                 errors.append({"cluster_id": cid, "error": str(exc)})
                 per_cluster_counts[cid] = 0
+                rec.fail(cid, type(exc).__name__)
                 continue
 
+            guard.note_target(SCRIPT, cid, False, page.url)
+            rec.ok(cid, len(items), zero_confirmed=(LAST_CLUSTER.get("zero_confirmed") if not items else None))
+            if LAST_CLUSTER.get("cut"):
+                rec.add_cut("per_cluster_cap", int(LAST_CLUSTER["cut"]))
             print(f"    got {len(items)} candidates")
             rows.extend(items)
             per_cluster_counts[cid] = len(items)
@@ -508,7 +559,7 @@ def main() -> int:
 
     print(f"\n✓ {raw_path} ({len(rows)} entries)")
     print(f"✓ {status_path} (errors={len(errors)})")
-    return 0
+    return rec.finish(EXIT_WALL if rec.guard else 0)
 
 
 if __name__ == "__main__":

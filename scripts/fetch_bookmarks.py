@@ -67,6 +67,13 @@ class Bookmark:
 
 
 from collector.exceptions import CookieExpiredError
+from collector import x_account_guard as guard
+from collector.x_run_record import RunRecord
+
+SCRIPT = "fetch_bookmarks"
+EXIT_WALL = 4  # 警告・ロック・本人確認・CAPTCHA の画面で止めた（ほかの台本と同じ番号）
+# 便の 1 行の記録に渡す今回の様子（2026-11-29 P-ENV-335）: 画面に投稿が出たか・結果なしの印・上限で切れた数
+LAST_RUN: Dict[str, object] = {}
 
 
 def load_cookies(profile_path: str = "./x_profile") -> list:
@@ -421,7 +428,26 @@ def _merge_dom_graphql(dom_bm: Optional[Bookmark], gql_bm: Bookmark) -> Bookmark
 
 # ── テキスト空ブックマーク補完取得 ──────────────────────────────
 
-def _backfill_empty_text(page, bookmarks: List[Bookmark], max_items: int = 30) -> int:
+BACKFILL_MAX = 30
+
+
+def _is_login_url(url: str) -> bool:
+    """ログイン画面への転送か（今までの判定と同じ 2 つの印）."""
+    return "/login" in (url or "") or "/i/flow/login" in (url or "")
+
+
+def _empty_state_seen(page) -> bool:
+    """画面の結果なしの印（ほかの台本と同じ 2 つの名前）を見たか."""
+    for sel in ('[data-testid="empty_state_header_text"]', '[data-testid="emptyState"]'):
+        try:
+            if page.locator(sel).count():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+    return False
+
+
+def _backfill_empty_text(page, bookmarks: List[Bookmark], max_items: int = BACKFILL_MAX) -> int:
     """テキスト空のブックマークを個別ツイートページで補完取得する。
 
     ブックマークタイムライン上でArticleカード等の特殊レイアウトにより
@@ -442,6 +468,7 @@ def _backfill_empty_text(page, bookmarks: List[Bookmark], max_items: int = 30) -
         try:
             page.goto(bm.url, wait_until="domcontentloaded", timeout=12000)
             page.wait_for_timeout(3000)
+            guard.check_page(page, SCRIPT)  # 個別ページで警告の画面が出たら札を書いて止める（握りつぶさない）
             text_el = page.locator('[data-testid="tweetText"]')
             if text_el.count():
                 try:
@@ -453,6 +480,8 @@ def _backfill_empty_text(page, bookmarks: List[Bookmark], max_items: int = 30) -
                     bm.is_long_form = len(bm.text) > 280
                     filled += 1
             time.sleep(random.uniform(0.5, 1.5))
+        except guard.XAccountDanger:
+            raise
         except Exception as exc:
             logger.debug("補完取得スキップ %s: %s", bm.url, exc)
 
@@ -594,15 +623,14 @@ def fetch_bookmarks(
                 viewport={"width": 1280, "height": 900},
                 locale="ja-JP",
                 timezone_id="Asia/Tokyo",
-                args=["--disable-blink-features=AutomationControlled"],
+                # 隠す指定（--disable-blink-features=AutomationControlled）は 2026-11-29 に外した（P-ENV-335 案 2・A3）
             )
             context.on("response", handle_response)
             page = context.pages[0] if context.pages else context.new_page()
         else:
-            browser = pw.chromium.launch(
-                headless=headless,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
+            # 隠す指定は 2026-11-29 に外した（P-ENV-335 案 2・A4＝毎朝と週 1 の便が通る所）。
+            # 名乗り（user_agent の上書き）は案 2 で変えない物なので残す
+            browser = pw.chromium.launch(headless=headless)
 
             # Service Worker を無効化して GraphQL を直接傍受
             context = browser.new_context(
@@ -627,15 +655,25 @@ def fetch_bookmarks(
         page.goto("https://x.com/i/bookmarks", wait_until="domcontentloaded", timeout=60000)
         time.sleep(random.uniform(4.0, 6.0))
 
-        if "/login" in page.url or "/i/flow/login" in page.url:
-            raise CookieExpiredError.login_redirect(page.url)
+        # 警告・ロック・本人確認・CAPTCHA の画面なら札を書いて XAccountDanger（@twittora_ の自動を全部止める）
+        guard.check_page(page, SCRIPT)
+        if _is_login_url(page.url):
+            wall_url = page.url
+            # ホームを 1 回だけ開き直し、そこでも転送なら札（1 回の転送では止めない）
+            if guard.confirm_login_after_wall(page, SCRIPT, "bookmarks", wall_url, is_wall=_is_login_url):
+                LAST_RUN["guard"] = "login_redirect"
+            raise CookieExpiredError.login_redirect(wall_url)
+        guard.note_target(SCRIPT, "bookmarks", False, page.url)
 
         # ツイートカードの表示を待つ
         try:
             page.wait_for_selector('[data-testid="tweet"]', timeout=15000)
             logger.info("ブックマーク表示確認")
+            LAST_RUN["tweets_seen"] = True
         except Exception:
-            logger.warning("ブックマークが表示されません（0件の可能性）")
+            # 「本当に 0 件」は結果なしの印を見た時だけ。ほかは不明（読み込み失敗と区別できない）
+            LAST_RUN["zero_confirmed"] = _empty_state_seen(page)
+            logger.warning("ブックマークが表示されません（0件の可能性・結果なしの印=%s）", LAST_RUN["zero_confirmed"])
             stopped_reason = "end"
             return all_bookmarks
 
@@ -657,10 +695,12 @@ def fetch_bookmarks(
             if max_scrolls is not None and scroll_count >= max_scrolls:
                 logger.info("最大スクロール数(%d)に到達", max_scrolls)
                 stopped_reason = "end"
+                LAST_RUN.setdefault("cut", {})["max_scrolls"] = 1
                 break
 
             if _is_runtime_exceeded():
                 stopped_reason = "max_runtime"
+                LAST_RUN.setdefault("cut", {})["max_runtime"] = 1
                 break
 
             # スクロール前のツイートカード数を記録
@@ -716,8 +756,11 @@ def fetch_bookmarks(
             if bm.url in graphql_bookmarks:
                 all_bookmarks[i] = _merge_dom_graphql(bm, graphql_bookmarks[bm.url])
 
-        # テキスト空ブックマークを個別ページから補完取得
-        filled = _backfill_empty_text(page, all_bookmarks)
+        # テキスト空ブックマークを個別ページから補完取得（上限 30 件・超えた数は記録に残す）
+        n_empty = sum(1 for bm in all_bookmarks if not bm.text and bm.url)
+        if n_empty > BACKFILL_MAX:
+            LAST_RUN.setdefault("cut", {})["backfill_cap"] = n_empty - BACKFILL_MAX
+        filled = _backfill_empty_text(page, all_bookmarks, max_items=BACKFILL_MAX)
 
         # 出力ファイルの最終書き出し
         if append and out_path:
@@ -797,6 +840,11 @@ def main():
     parser.add_argument("--profile", default="./x_profile", help="Cookieプロファイルパス")
     args = parser.parse_args()
 
+    # 便の 1 行の記録（data/x_runs/run_log.jsonl）と守りの札（札があれば X を開かずに終了 5）
+    rec = RunRecord(SCRIPT, youto=2, target="bookmarks", yotei=1)
+    guard.assert_not_stopped(SCRIPT, rec)
+    LAST_RUN.clear()
+
     try:
         bookmarks = fetch_bookmarks(
             profile_path=args.profile,
@@ -818,8 +866,23 @@ def main():
         print(f"出力: {args.out}")
         if args.checkpoint:
             print(f"チェックポイント: {args.checkpoint}")
+        # 新しく保存した件数。0 件は「画面に投稿が出た（全部既知）」か「結果なしの印」の時だけ本当に 0 件
+        zero_ok = True if LAST_RUN.get("tweets_seen") else (LAST_RUN.get("zero_confirmed") or None)
+        rec.ok("bookmarks", len(bookmarks), zero_confirmed=zero_ok)
+        for name, n in (LAST_RUN.get("cut") or {}).items():
+            rec.add_cut(name, int(n))
+        rec.finish(0)
 
+    except guard.XAccountDanger as e:
+        logger.error("X の警告の画面（%s）。@twittora_ の自動を止めました: %s", e.kind, e.url)
+        rec.guard = e.kind
+        rec.fail("bookmarks", f"guard_{e.kind}")
+        sys.exit(rec.finish(EXIT_WALL))
     except CookieExpiredError as e:
+        rec.fail("bookmarks", "login_redirect")
+        if LAST_RUN.get("guard"):
+            rec.guard = str(LAST_RUN["guard"])
+        rec.finish(20)
         logger.error("Cookie期限切れ: %s", e)
         print("\nCookieが期限切れです。以下を実行してください:")
         print("  python3 scripts/import_chrome_cookies.py --chrome-profile \"<Chrome profile>\" --account <your-account>")
@@ -827,7 +890,8 @@ def main():
         sys.exit(20)
     except Exception as e:
         logger.exception("予期しないエラー")
-        sys.exit(1)
+        rec.fail("bookmarks", type(e).__name__)
+        sys.exit(rec.finish(1))
 
 
 if __name__ == "__main__":
