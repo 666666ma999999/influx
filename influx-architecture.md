@@ -78,6 +78,9 @@ flowchart LR
 | 計測の唯一口 | X 投稿の数値（likes/replies/views/bookmarks/RT/quotes）を測る**唯一のオンデマンド計測モジュール**。取得経路（syndication / fxtwitter）を `sources` に残し、取れない値は 0 でなく `null` にする | `scripts/x_metrics_lib.py`（2026-08-19 新設・それまで経路ごとの独自実装で同じ投稿の数字が食い違っていた〔17/17件不一致・「万」パース全損で3万いいね→0保存〕） | 呼ばれた時 | 🐳 |
 | 契約の見張り | 「0は書かない」契約の違反を検知する report-only の見張り。`output/bookmarks.jsonl` の**凍結行が増減していないか**と、新規行の指標が null かを検査（増えても減っても違反＝差し替え・null 化も拾う） | `scripts/check_metric_contract.py`（⚠️ docstring は「毎日実行」だが **launchd・runner への配線は 0 件**＝実行は手動・2026-08-29 実測。直近実行は `OK: 全267行・数値入り行 243（凍結値 243 と一致）・破損行 0`） | 手動（未配線） | 🖐 |
 | ジャンル別 imp パイロット | 「儲かりそう・得だ」ジャンル別に X の投稿がどれだけ見られるかを測る（P-INF-21・2026-09-27 裁定）。検索で拾えた投稿（いいね下限なし）を母集団に、投稿ページの閲覧数÷プロフィールのフォロワー数をジャンル別に中央値・上位10%で出す。既存の値上がり検出 55 クエリとは別系統 | `scripts/imp_pilot.py`（collect→enrich→report）・`configs/imp_pilot.json`（ジャンル×クエリ・件数は jq で引く）・`data/imp_pilot/{posts,metrics,collect_log}.jsonl`・`output/imp_pilot_report.md`・追跡 `tasks/imp_pilot.md`。閲覧数は autopost 取得器の日本語 UI 欠陥を避けて自前で読む（`views_from_label`） | 手動（xstock-vnc・1 日 1 回まで） | 🖐 |
+| 便の 1 行の記録・守りの札 | X の便（C＝@twittora_ の合鍵）ごとに〈予定・打てた・取れた・本当に 0 件・不明の 0 件・上限で切れた・失敗〉を 1 行残す／警告・ロック・本人確認・CAPTCHA の画面で札を書き、C の自動を全部止める（外すのは人） | `collector/x_run_record.py`→`data/x_runs/run_log.jsonl`・`collector/x_account_guard.py`→`data/x_guard/STOP.json`・再開 `scripts/x_guard.py --resume`（2026-11-29 P-ENV-335） | 各便の中 | ⏰🐳 |
+| 用途ごとの 5 行 | AI日報の先頭に、用途（記事ネタ・客の声・相場・投資）ごとの便の結果・動かなかった便・週 1 のリサーチの止まり・相場の 1 日の跳び（兆しではなく候補）・札・合鍵の日数を出す | `scripts/x_youto_report.py`（予定の表 `configs/x_run_schedule.json`）←`~/.claude/scripts/ai_daily_report_run.sh` が呼ぶ（2026-11-29） | 毎朝 08:00 | ⏰ |
+| リスト読み（信頼・投資） | X の非公開リスト 2 本を読み、前の回（投資は前の回・信頼は前の前の回）の頭まで届いたかを記録。投資は銘柄の印と理由の語がある投稿を兆しの候補に | `scripts/x_list_reader.py`・`configs/x_lists.json`→`output/x_lists/<名>/`（2026-11-29 P-ENV-335 案 2） | ⚠️ 未登録（`list_id` が空の間は X を開かず skipped） | 🖐🐳 |
 
 > ⚠️ フォロワー計測（`fetch_followers.py`）は**定期実行に配線されていない**。呼び出しは `x_watchlist_tracer.py` の中だけ（2026-08-14 実測 grep）。
 

@@ -62,6 +62,7 @@
 - **plist のコメントに `--` を書くと XML として壊れ、機械が読めなくなる**。`com.influx.tob-monthly.plist` が
   この状態だった（2026-08-14 修理済み）。コメントでオプションを書くときは `- -` と離す。
 - 平日指定は `Weekday` の並記（月〜金の5エントリ）で表現されている＝表では「月曜…／火曜…」と並ぶ。
+- **X の便（@twittora_ の合鍵で開く物）の終了コード**（2026-11-29 P-ENV-335）: 0=成功・1=1 本も取れなかった・3=一部の失敗・4=ログイン壁か警告の画面（守りの札 `data/x_guard/STOP.json` を書く）・5=札があって何もしなかった・20=ブックマークの合鍵切れ。**包み（`*_run.sh`）が 5 分後に打ち直すのは 1 だけ**（3・4・5 を打ち直すと @twittora_ の回数が倍になる）。札を外すのは人だけ＝`/usr/bin/python3 scripts/x_guard.py --resume`。便ごとの 1 行の記録は `data/x_runs/run_log.jsonl`、便の予定の表は `configs/x_run_schedule.json`（`scripts/x_youto_report.py --check-schedule` で plist と照らす）。
 
 ## 5. 関連正本
 
