@@ -582,7 +582,11 @@ def main() -> int:
             # P1: 空本文の隔離と救済（likes 上位のみ・cap つき）
             empties = sorted((r for r in deduped if not r["content"]), key=lambda r: r["likes"], reverse=True)
             refetched = 0
-            for r in empties[: args.refetch_cap]:
+            # 札・ログイン壁で止めた回は、個別の投稿も開かない（C の自動を全部止める・2026-11-29 Codex 読み直し）
+            stop_refetch = bool(rec.guard or wall_errors or guard.read_stop() is not None)
+            if stop_refetch:
+                print("  札・ログイン壁で止めたので、本文の取り直しはしない")
+            for r in ([] if stop_refetch else empties[: args.refetch_cap]):
                 text = refetch_content(page, r["url"])
                 if text:
                     r["content"] = text
@@ -590,13 +594,13 @@ def main() -> int:
                     refetched += 1
             if empties:
                 print(f"  空本文: {len(empties)} 件（個別再取得で {refetched} 件救済）")
-            rec.add_cut("refetch_cap", max(0, len(empties) - args.refetch_cap))
+            rec.add_cut("refetch_cap", len(empties) if stop_refetch else max(0, len(empties) - args.refetch_cap))
 
             # 2026-11-19: 一覧で切れた長い投稿を、いいねの多い順に投稿の画面で全文へ取り直す
             cut = sorted((r for r in deduped if r.get("content_truncated") and r["content"]),
                          key=lambda r: r["likes"], reverse=True)
             filled = 0
-            for r in cut[: args.fulltext_cap]:
+            for r in ([] if stop_refetch else cut[: args.fulltext_cap]):
                 text = refetch_content(page, r["url"])
                 if len(text) > len(r["content"]):
                     r["content"] = text.replace("\u2028", " ").replace("\u2029", " ")
@@ -606,7 +610,7 @@ def main() -> int:
             if cut:
                 print(f"  途中で切れた本文: {len(cut)} 件（全文に取り直し {filled} 件・残り {len(cut) - filled} 件は切れたまま）")
             # 上限で黙って切れた分（監査 ②-4: 11/23 は 220 件のうち 200 件が切れたまま）
-            rec.add_cut("fulltext_cap", max(0, len(cut) - args.fulltext_cap))
+            rec.add_cut("fulltext_cap", len(cut) if stop_refetch else max(0, len(cut) - args.fulltext_cap))
 
             # Fix1/Fix4(2026-07-26): syndication API（無認証・cap は refetch-cap と別枠）で
             # DOM再取得後もなお空の行を救済（X Articles対応）し、DOM由来の本文の翻訳/切断も正規化

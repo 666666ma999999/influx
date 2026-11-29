@@ -136,6 +136,21 @@ class CollectExitTest(unittest.TestCase):
         self.assertEqual(self._run(cq), 4)
         self.assertEqual(self._row()["guard"], "lock")
 
+    def test_danger_stops_refetch(self):
+        # 札で止めた後に、本文の取り直しで個別の投稿を開かない（2026-11-29 Codex 読み直し P1）
+        def cq(page, q, *a, **k):
+            if q == "q1":
+                m.LAST_QUERY["zero_confirmed"] = False
+                return [{"id": "1", "likes": 10, "content": "", "impressions": 1, "author": "a",
+                         "posted_at": "", "url": "https://x.com/a/status/1"}]
+            g.trip("lock", "t", "https://x.com/account/access")
+            raise g.XAccountDanger("lock", "https://x.com/account/access")
+        opened = []
+        with mock.patch.object(m, "refetch_content", lambda page, url: opened.append(url) or ""):
+            self.assertEqual(self._run(cq), 4)
+        self.assertEqual(opened, [])
+        self.assertEqual(self._row()["cut"].get("refetch_cap"), 1)
+
     def test_stop_file_skips(self):
         g.trip("captcha", "t")
         with self.assertRaises(SystemExit) as cm:

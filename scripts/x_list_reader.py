@@ -155,7 +155,9 @@ def read_list(page, list_id: str, stop_id: Optional[int], max_scrolls: int,
                 continue
             if card and card["tweet_id"] not in by_id:
                 by_id[card["tweet_id"]] = card
-        if stop_id is not None and by_id and min(int(k) for k in by_id) <= stop_id:
+        # 届いたかは「その人の投稿」だけで見る（リポストは古い番号が上に来るので 1 件で誤って届いたにしない・2026-11-29 Codex 読み直し）
+        own = _own_ids(by_id.values())
+        if stop_id is not None and own and min(own) <= stop_id:
             info["reached"] = True
             break
         if info["scrolls"] >= max_scrolls:
@@ -168,6 +170,11 @@ def read_list(page, list_id: str, stop_id: Optional[int], max_scrolls: int,
         info["scrolls"] += 1
         page.wait_for_timeout(1500)
     return list(by_id.values()), info
+
+
+def _own_ids(cards) -> List[int]:
+    """リポスト・固定などの添え書き（social_context）が無い投稿の番号＝並びが時刻の順になっている物."""
+    return [int(c["tweet_id"]) for c in cards if not (c.get("social_context") or "").strip()]
 
 
 def _append_jsonl(path: Path, rows: List[dict]) -> None:
@@ -267,8 +274,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         _append_jsonl(OUT_ROOT / name / f"signals-{today}.jsonl", sig)
         rec.extra["signals"] = len(sig)
 
-    if rows:
-        ids = [int(r["tweet_id"]) for r in rows]
+    ids = _own_ids(rows)  # 次の回の止まる所も、その人の投稿の番号で持つ
+    if ids:
         state["runs"] = (state.get("runs", []) + [{
             "started_at": rec.started.isoformat(timespec="seconds"), "run_id": run_id,
             "head_id": str(max(ids)), "last_id": str(min(ids)), "n": len(rows)}])[-KEEP_RUNS:]

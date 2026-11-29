@@ -45,6 +45,8 @@ from bookmarks_keyword_digest_collect_browser import (  # noqa: E402  共有部�
 )
 
 from collector import x_account_guard as guard  # noqa: E402  @twittora_ を守る止め（P-ENV-335 §9）
+EXIT_PARTIAL = 3  # 一部の失敗（包みは打ち直さない）
+EXIT_WALL = 4     # ログイン壁・警告の画面（包みは打ち直さない）
 from collector.x_run_record import RunRecord  # noqa: E402  全部の便の 1 行の記録（P-ENV-335 §6）
 
 SCRIPT = "price_watch_collect"
@@ -351,8 +353,17 @@ def main() -> int:
     print(f"[done] ledger={args.ledger} appended={len(rows)} ok={ok_rows} wall={wall_hit}")
     # ok率80%未満は失敗扱い（部分的大障害を「成功」で握りつぶさない・Codexレビュー CONFIRMED-6。
     # ランナー側の有界再試行(1回)につながる）
+    # 終了コード（P-ENV-335・2026-11-29 Codex 読み直し）: 包みが打ち直すのは 1（1 本も取れなかった）だけ。
+    # 壁・警告の画面＝4（打ち直すと @twittora_ の回数が倍になる）／ok が 8 割未満でも 1 本以上取れた＝3（知らせるが打ち直さない）
     threshold = max(1, int(0.8 * len(entries)))
-    rc = 0 if ok_rows >= threshold else 1
+    if wall_hit or rec.guard:
+        rc = EXIT_WALL
+    elif ok_rows == 0:
+        rc = 1
+    elif ok_rows < threshold:
+        rc = EXIT_PARTIAL
+    else:
+        rc = 0
     return rec.finish(rc)
 
 

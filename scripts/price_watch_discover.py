@@ -32,6 +32,8 @@ sys.path.insert(0, str(APP / "scripts"))
 import fetch_bookmarks  # noqa: E402  Canonical cookie loader
 import x_search_collect_twittora as xs  # noqa: E402  Canonical 検索収集
 from collector import x_account_guard as guard  # noqa: E402  @twittora_ を守る止め（P-ENV-335 §9）
+EXIT_PARTIAL = 3  # 一部の失敗（包みは打ち直さない）
+EXIT_WALL = 4     # ログイン壁・警告の画面（包みは打ち直さない）
 from collector.x_run_record import RunRecord  # noqa: E402  全部の便の 1 行の記録（P-ENV-335 §6）
 from bookmarks_keyword_common import append_event  # noqa: E402  Canonical 台帳append
 from bookmarks_keyword_digest_collect_browser import (  # noqa: E402
@@ -353,7 +355,11 @@ def run_day(day: str, seen_ids: set[str] | None = None) -> int:
             "llm_refined": False, "candidates": [],
         })
         print("[done] 投稿ゼロ（候補なし・台帳へ status 行を記録）")
-        return 1 if stats["login_wall"] or stats["errors"] else 0
+        if stats["login_wall"]:
+            return EXIT_WALL
+        if stats["errors"]:
+            return EXIT_PARTIAL if stats["per_query"] else 1  # 1 本も打てなかった時だけ 1（包みが打ち直す）
+        return 0
 
     known = load_known_vocab()
     candidates = extract_candidates(posts, known)
@@ -379,7 +385,9 @@ def run_day(day: str, seen_ids: set[str] | None = None) -> int:
     for c in final[:10]:
         print(f"  {c['token']:<16} score={c['score']} authors={c['authors']} "
               f"price_hint={c['price_hint_posts']}  例: {c['sample'][:60]}")
-    return 0
+    if stats["login_wall"]:
+        return EXIT_WALL
+    return EXIT_PARTIAL if stats["errors"] else 0
 
 
 def main() -> int:
@@ -412,12 +420,12 @@ def main() -> int:
             r = run_day(day, seen_ids)
         except LoginWallError as exc:
             print(f"✗ ログイン壁で以降の日を中断: {exc}", file=sys.stderr)
-            return REC.finish(1)
+            return REC.finish(EXIT_WALL)
         rc = max(rc, r)
         if guard.read_stop() is not None:
             print("✗ 守りの札が書かれたので以降の日を中断", file=sys.stderr)
             REC.guard = (guard.read_stop() or {}).get("kind")
-            return REC.finish(1)
+            return REC.finish(EXIT_WALL)
     print(f"[window] days={len(days)} ran={ran} skipped={len(days) - ran} rc={rc}")
     return REC.finish(rc)
 

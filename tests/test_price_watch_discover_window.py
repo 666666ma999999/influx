@@ -123,5 +123,35 @@ class CrossDayDedup(unittest.TestCase):
         self.assertEqual(seen, {"a", "b"})
 
 
+
+class RunDayExitCode(unittest.TestCase):
+    """包みが打ち直すのは 1（1 本も打てなかった）だけ＝壁は 4・一部の失敗は 3（P-ENV-335 2026-11-29 Codex 読み直し）."""
+
+    def _rc(self, posts, stats):
+        with mock.patch.object(d, "collect_posts", return_value=(posts, stats)), \
+             mock.patch.object(d, "load_known_vocab", return_value=set()), \
+             mock.patch.object(d, "extract_candidates", return_value=[]), \
+             mock.patch.object(d, "llm_refine", return_value=[]), \
+             mock.patch.object(d, "append_event", lambda *_: None):
+            return d.run_day("2026-10-02", set())
+
+    def test_wall_no_posts_is_4(self):
+        self.assertEqual(self._rc([], {"per_query": {}, "login_wall": True, "errors": []}), 4)
+
+    def test_all_failed_is_1(self):
+        self.assertEqual(self._rc([], {"per_query": {}, "login_wall": False, "errors": ["q: E"]}), 1)
+
+    def test_some_failed_no_posts_is_3(self):
+        self.assertEqual(self._rc([], {"per_query": {"q": 0}, "login_wall": False, "errors": ["r: E"]}), 3)
+
+    def test_some_failed_with_posts_is_3(self):
+        st = {"per_query": {"q": 1}, "login_wall": False, "errors": ["r: E"]}
+        self.assertEqual(self._rc([{"id": "a", "content": "x"}], st), 3)
+
+    def test_wall_with_posts_is_4(self):
+        st = {"per_query": {"q": 1}, "login_wall": True, "errors": []}
+        self.assertEqual(self._rc([{"id": "a", "content": "x"}], st), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

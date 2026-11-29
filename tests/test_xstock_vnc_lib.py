@@ -219,7 +219,7 @@ class XpriceWatchRunnerTest(unittest.TestCase):
             capture_output=True, text=True, env=env, timeout=120,
         )
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("収集が2回失敗", res.stderr)
+        self.assertIn("収集が失敗(rc=1", res.stderr)
         self.assertIn("osascript", self.call_log.read_text(encoding="utf-8"))
 
 

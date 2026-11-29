@@ -43,7 +43,9 @@ before=0
 # 出力は画面に流しつつ変数にも持つ（最後の "[window] ... ran=N" 行で「全日スキップ」を見分けるため）
 out=$($DISCOVER_CMD 2>&1); rc=$?
 printf '%s\n' "$out"
-if [ "$rc" -ne 0 ]; then
+# 打ち直すのは rc=1（1 本も打てなかった）だけ。3=一部の失敗・4=壁と警告の画面・5=守りの札は打ち直さない
+# （打ち直すと @twittora_ の回数が倍になる・P-ENV-335 2026-11-29）
+if [ "$rc" -eq 1 ]; then
   echo "発見器失敗(rc=$rc)。5分待って1回だけ再試行..."
   sleep 300
   out=$($DISCOVER_CMD 2>&1); rc=$?
@@ -56,7 +58,7 @@ after=0
 if [ "$rc" -ne 0 ]; then
   # 失敗こそ通知する（機能マップ §5「成功でなく失敗を通知」）。status 行は発見器自身が台帳に残す
   last_status=$(tail -n 1 "$QUEUE" 2>/dev/null | /usr/bin/python3 -c 'import sys,json; d=json.loads(sys.stdin.readline() or "{}"); print(d.get("status",""))' 2>/dev/null || echo "")
-  discover_notify "発見器が2回失敗 (rc=$rc status=${last_status:-?})。ログイン壁なら Cookie 再取得（refresh-x-cookies）"
+  discover_notify "発見器が失敗 (rc=${rc}・1=2回とも失敗・3=一部・4=壁か警告・5=札 status=${last_status:-?})。ログイン壁なら Cookie 再取得（refresh-x-cookies）"
   exit "$rc"
 fi
 

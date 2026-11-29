@@ -94,11 +94,15 @@ class _Page:
         return ""
 
 
+REPOSTS = {50}  # 古い投稿のリポスト（上の方に古い番号が出る）
+
+
 def _card(art):
     i = art["id"]
     text = {"900": "7203 トヨタ 上方修正で決算が良い", "899": "今日は晴れ", "898": "$NVDA earnings beat"}.get(str(i), "x")
+    ctx = "a reposted" if i in REPOSTS else ""
     return {"tweet_id": str(i), "author": "a", "url": f"https://x.com/a/status/{i}", "posted_at": None,
-            "text": text, "text_truncated": False, "social_context": "", "metrics": {}, "scraped_at": "t"}
+            "text": text, "text_truncated": False, "social_context": ctx, "metrics": {}, "scraped_at": "t"}
 
 
 @unittest.skipIf(IMPORT_ERR is not None, f"依存が無い: {IMPORT_ERR}")
@@ -201,6 +205,19 @@ class ListReaderTest(unittest.TestCase):
         row = self._row()
         self.assertEqual(row["cut"], {"list_not_reached": 1})
         self.assertEqual(row["status"], "partial")
+
+    def test_old_repost_is_not_reached(self):
+        # 古いリポスト 1 件で「届いた」と誤らない・止まる所もその人の投稿で持つ（2026-11-29 Codex 読み直し P1）
+        sp = self.d / "out" / "shinrai"
+        sp.mkdir(parents=True)
+        (sp / "state.json").write_text(json.dumps({"runs": [{"head_id": "898"}, {"head_id": "905"}]}))
+        page = _Page([[910, 50], [909], [908], [907], [906]])
+        self.assertEqual(self._run(page), 0)
+        row = self._row()
+        self.assertFalse(row["extra"]["reached"])
+        self.assertEqual(row["cut"], {"list_not_reached": 1})
+        st = json.loads((sp / "state.json").read_text())
+        self.assertEqual(st["runs"][-1]["last_id"], "907")
 
     def test_empty_list_true_zero(self):
         self.assertEqual(self._run(_Page([], empty=True)), 0)
