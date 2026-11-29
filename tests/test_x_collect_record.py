@@ -144,5 +144,27 @@ class CollectExitTest(unittest.TestCase):
         self.assertEqual(self._row()["status"], "skipped")
 
 
+
+try:
+    from collector import x_collector as xc  # noqa: E402
+    XC_ERR = None
+except Exception as exc:  # noqa: BLE001
+    XC_ERR = exc
+
+
+@unittest.skipIf(XC_ERR is not None, f"依存が無い: {XC_ERR}")
+class SafeCollectorGuardTest(unittest.TestCase):
+    """週 1 のリサーチと投資の見張りが使う部品は、札があれば X を開かない（P-ENV-335 §9）."""
+
+    def test_stop_file_blocks_without_browser(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"X_GUARD_DIR": d}), \
+                mock.patch.object(xc, "sync_playwright", side_effect=AssertionError("開いてはいけない")):
+            g.trip("lock", "t")
+            res = xc.SafeXCollector(profile_path=d).collect("https://x.com/search?q=a")
+        self.assertEqual(res.status, "blocked")
+        self.assertEqual(res.error_type, "guard_stop")
+
+
 if __name__ == "__main__":
     unittest.main()

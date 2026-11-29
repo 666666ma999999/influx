@@ -14,6 +14,7 @@ from typing import List, Dict, Optional
 
 from .config import COLLECTION_SETTINGS, PROFILE_PATH, OUTPUT_DIR
 from .exceptions import CookieExpiredError
+from . import x_account_guard as guard  # @twittora_ を守る止め（P-ENV-335 §9・2026-11-29）
 from collector.logger import get_logger
 from dataclasses import dataclass
 
@@ -94,6 +95,13 @@ class SafeXCollector:
         print(f"動的終了: 新規0件が{stop_after_empty}回連続で終了")
         print(f"{'='*60}\n")
 
+        # 守りの札があれば開かない（警告・ロック・本人確認・CAPTCHA の後は C の自動を全部止める＝企画 §9）
+        st = guard.read_stop()
+        if st is not None:
+            msg = f"守りの札があるので開かない: {st.get('kind_ja') or st.get('kind')}（{st.get('at', '?')}）"
+            print(f"X_GUARD_STOPPED {msg}")
+            return CollectionResult(tweets=[], status="blocked", error_type="guard_stop", error_message=msg)
+
         # Cookieファイルを確認
         cookies = self._load_cookies()
         if cookies:
@@ -163,11 +171,17 @@ class SafeXCollector:
                 # 初期読み込み待機
                 self._human_wait(3, 5)
 
+                # 警告・ロック・本人確認・CAPTCHA の画面なら札を書いて止める（XAccountDanger）
+                guard.check_page(page, "x_collector")
+
                 # ログイン状態確認
                 if not self._check_login_status(page):
                     logger.warning("ログイン未確認", extra={"extra_data": {"url": search_url, "action": "scripts/import_chrome_cookies.py で Chrome から Cookie を抽出してください（refresh-x-cookies スキル参照）"}})
+                    # 続く口座（次の台本の起動も含む）でも戻らなければ札（1 口座だけで後で戻った時は止めない）
+                    guard.note_target("x_collector", group_name, True, page.url or search_url)
                     raise CookieExpiredError.login_redirect(page.url or search_url)
 
+                guard.note_target("x_collector", group_name, False)
                 logger.info("ログイン確認OK", extra={"extra_data": {"url": search_url}})
 
                 # 動的終了判定用カウンター
@@ -215,6 +229,13 @@ class SafeXCollector:
 
             except CookieExpiredError:
                 raise
+            except guard.XAccountDanger as e:
+                logger.warning("警告の画面で停止", extra={"extra_data": {"kind": e.kind, "url": e.url}})
+                return CollectionResult(
+                    tweets=self.tweets, status="blocked",
+                    error_type=f"guard_{e.kind}", error_message=str(e),
+                    collected_count=len(self.tweets)
+                )
             except Exception as e:
                 error_str = str(e)
                 error_type = self._classify_error(error_str)

@@ -24,6 +24,8 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from collector.x_collector import SafeXCollector  # noqa: E402  Canonical収集器
+from collector import x_account_guard as guard  # noqa: E402  @twittora_ を守る止め（P-ENV-335 §9）
+from collector.x_run_record import RunRecord  # noqa: E402  全部の便の 1 行の記録（P-ENV-335 §6）
 
 
 def iso_to_ymd(s: str) -> str | None:
@@ -76,6 +78,9 @@ def main() -> int:
     print(f"[recollect] account=@{acc} query='{query}'")
     print(f"[recollect] profile={args.profile} max_scrolls={args.max_scrolls}")
 
+    rec = RunRecord("recollect_account", youto=5, michi="C", yotei=1, target=acc)
+    rec.install_atexit()
+    guard.assert_not_stopped("recollect_account", rec)
     collector = SafeXCollector(profile_path=args.profile)
     res = collector.collect(url, max_scrolls=args.max_scrolls,
                             group_name=f"recollect:{acc}", stop_after_empty=args.stop_after_empty)
@@ -122,7 +127,14 @@ def main() -> int:
     }
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"[recollect] status={res.status} raw={len(res.tweets)} own={len(posts)} -> {out.relative_to(ROOT)}")
-    return 0 if res.status == "success" else 2
+    if res.status == "success":
+        # 0 件は「本当に 0 件」と確かめていない＝不明（監査 ②-1: okasira は 2 週 0 件でも成功だった）
+        rec.ok(acc, len(posts), zero_confirmed=False)
+    else:
+        rec.fail(acc, f"{res.status}: {res.error_type or ''} {(res.error_message or '')[:80]}".strip())
+        if (res.error_type or "").startswith("guard_") and res.error_type != "guard_stop":
+            rec.guard = res.error_type[len("guard_"):]
+    return rec.finish(0 if res.status == "success" else 2)
 
 
 if __name__ == "__main__":

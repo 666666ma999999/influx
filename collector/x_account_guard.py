@@ -43,7 +43,8 @@ DANGER_TEXT_MARKERS = (
     ("Your account is locked", "lock"),
     ("アカウントは凍結されています", "suspended"),
     ("Your account is suspended", "suspended"),
-    ("本人確認", "verify"),
+    ("本人確認が必要", "verify"),
+    ("本人であることを確認", "verify"),
     ("Verify your identity", "verify"),
     ("Confirm your identity", "verify"),
     ("人間であることを確認", "captcha"),
@@ -52,7 +53,7 @@ DANGER_TEXT_MARKERS = (
     ("CAPTCHA", "captcha"),
     ("不審なアクティビティ", "warning"),
     ("unusual activity", "warning"),
-    ("自動化された", "warning"),
+    ("自動化された動作", "warning"),
     ("automated behavior", "warning"),
 )
 KIND_JA = {
