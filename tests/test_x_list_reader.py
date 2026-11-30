@@ -94,6 +94,26 @@ class _Page:
         return ""
 
 
+class _CrashPage(_Page):
+    """crash_after 回ページを送った後の送りで、描画の部分が落ちた時の誤りを出す."""
+
+    def __init__(self, ids_pages, crash_after, crash_on_locator=False, message="Page.evaluate: Target crashed "):
+        super().__init__(ids_pages)
+        self.crash_after = crash_after
+        self.crash_on_locator = crash_on_locator
+        self.message = message
+
+    def locator(self, sel):
+        if self.crash_on_locator and sel == "article":
+            raise RuntimeError("Locator.all: Target crashed ")
+        return super().locator(sel)
+
+    def evaluate(self, js):
+        if "scrollBy" in js and self.pos >= self.crash_after:
+            raise RuntimeError(self.message)
+        return super().evaluate(js)
+
+
 REPOSTS = {50}  # 古い投稿のリポスト（上の方に古い番号が出る）
 
 
@@ -138,12 +158,12 @@ class ListReaderTest(unittest.TestCase):
     def _row(self):
         return json.loads(self.log.read_text().splitlines()[-1])
 
-    def _run(self, page, name="shinrai"):
+    def _run(self, page, name="shinrai", close=None):
         ctx = types.SimpleNamespace(add_cookies=lambda c: None, new_page=lambda: page)
 
         def launch(**kw):
             self.launch_args.append(kw)
-            return types.SimpleNamespace(new_context=lambda **k: ctx, close=lambda: None)
+            return types.SimpleNamespace(new_context=lambda **k: ctx, close=close or (lambda: None))
 
         pw = types.SimpleNamespace(chromium=types.SimpleNamespace(launch=launch))
 
@@ -234,6 +254,56 @@ class ListReaderTest(unittest.TestCase):
         g.trip("captcha", "t")
         self.assertEqual(self._run(_Page([[900]])), 5)
         self.assertEqual(self.launch_args, [])
+
+    def test_renderer_crash_keeps_rows_partial(self):
+        # 2026-11-30 実測: 信頼を長く送ると Page.evaluate: Target crashed。読めた分は残し、partial・終了 0
+        page = _CrashPage([[900, 899], [898, 897], [896]], crash_after=2)
+        self.assertEqual(self._run(page), 0)
+        row = self._row()
+        self.assertEqual(row["status"], "partial")
+        self.assertEqual(row["cut"], {"renderer_crash": 1})
+        self.assertTrue(row["extra"]["crashed"])
+        self.assertEqual(row["toreta"], 5)  # 送り 2 回までに見えた 900〜896
+        st = json.loads((self.d / "out" / "shinrai" / "state.json").read_text())
+        self.assertEqual(st["runs"][-1]["head_id"], "900")
+
+    def test_renderer_crash_before_any_row_fails(self):
+        page = _CrashPage([[900]], crash_after=0, crash_on_locator=True)
+        self.assertEqual(self._run(page), 1)
+        row = self._row()
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["fail_reasons"], ["renderer_crash"])
+
+    def test_other_error_is_not_crash(self):
+        page = _CrashPage([[900]], crash_after=0, message="Page.evaluate: something else")
+        self.assertEqual(self._run(page), 1)
+        self.assertEqual(self._row()["status"], "failed")
+
+    def test_record_written_before_browser_close(self):
+        # 落ちた後の後始末で誤りが出ても、投稿と 1 行の記録は先に書かれている（2026-11-30 Codex 読み直し）
+        def bad_close():
+            self.assertTrue(self.log.exists() and self.log.read_text().strip(), "閉じる前に 1 行が無い")
+            raise RuntimeError("Browser.close: Target page, context or browser has been closed")
+        page = _CrashPage([[900, 899], [898]], crash_after=1)
+        self.assertEqual(self._run(page, close=bad_close), 0)
+        self.assertEqual(self._row()["cut"], {"renderer_crash": 1})
+        self.assertEqual(len(list((self.d / "out" / "shinrai").glob("list-*.jsonl"))), 1)
+
+    def test_incomplete_run_keeps_aim_for_next(self):
+        # 届かずに終えた回の後は、その回が目指した所まで戻る＝抜けた区間を取り戻す（2026-11-30 Codex 読み直し）
+        sp = self.d / "out" / "toushi"
+        sp.mkdir(parents=True)
+        (sp / "state.json").write_text(json.dumps({"runs": [{"head_id": "800", "last_id": "700"}]}))
+        self.assertEqual(self._run(_Page([[910], [909], [908], [907], [906]]), "toushi"), 0)
+        st = json.loads((sp / "state.json").read_text())
+        self.assertTrue(st["runs"][-1]["incomplete"])
+        self.assertEqual(st["runs"][-1]["aim_id"], "800")
+        self.assertEqual(m.stop_id_for(st, 1), 800)  # 次の回も 800 まで（前の回の頭 910 では止めない）
+        # 届いた回は incomplete を付けない
+        self.assertEqual(self._run(_Page([[950, 920], [910, 850], [800]]), "toushi"), 0)
+        st = json.loads((sp / "state.json").read_text())
+        self.assertNotIn("incomplete", st["runs"][-1])
+        self.assertEqual(m.stop_id_for(st, 1), 950)
 
     def test_toushi_signals(self):
         self.assertEqual(self._run(_Page([[900, 899, 898]]), "toushi"), 0)

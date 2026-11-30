@@ -12,6 +12,7 @@ Docker は起動しない:
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -241,7 +242,7 @@ class XListRunnerTest(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def run_runner(self, rc: int, name: str = "toushi") -> subprocess.CompletedProcess:
+    def run_runner(self, rc: int, name: str = "toushi", extra=None) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
             "PATH": f"{self.bin}:{os.environ['PATH']}",
@@ -250,6 +251,8 @@ class XListRunnerTest(unittest.TestCase):
             "RETRY_SLEEP_SEC": "0",
             "FAKE_RC": str(rc),
             "READ_CMD": f"{self.bin / 'fake_reader'} --list {name}",
+            "X_RUN_LOG": str(Path(self._tmp.name) / "unused_run_log.jsonl"),
+            **(extra or {}),
         }
         return subprocess.run(["bash", str(REPO / "scripts" / "x_list_run.sh"), name],
                               capture_output=True, text=True, env=env, timeout=60)
@@ -263,6 +266,30 @@ class XListRunnerTest(unittest.TestCase):
                 self.assertEqual(res.returncode, rc)
                 self.assertEqual(log.count("reader "), want_calls)
                 self.assertEqual(log.count("osascript "), want_notify)
+
+    def test_timeout_without_row_adds_failed_row(self) -> None:
+        # 時間の上限で止めた（124）のに台本の 1 行が無い → 包みが失敗の 1 行を足す（2026-11-30 Codex 読み直し）
+        log = Path(self._tmp.name) / "run_log.jsonl"
+        log.write_text('{"script": "x_list_reader", "target": "toushi"}\n', encoding="utf-8")  # 前の回の行は数えない
+        env_extra = {"X_RUN_LOG": str(log)}
+        res = self.run_runner(124, extra=env_extra)
+        self.assertEqual(res.returncode, 124)
+        rows = [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[-1]["status"], "failed")
+        self.assertEqual(rows[-1]["target"], "toushi")
+        self.assertEqual(rows[-1]["exit_code"], 124)
+        self.assertIn("timeout", rows[-1]["fail_reasons"][0])
+
+    def test_timeout_with_row_does_not_duplicate(self) -> None:
+        log = Path(self._tmp.name) / "run_log.jsonl"
+        log.write_text("", encoding="utf-8")
+        fake = self.bin / "fake_reader"
+        fake.write_text('#!/bin/bash\necho \'{"script": "x_list_reader", "target": "toushi"}\' >> "$X_RUN_LOG"\nexit "$FAKE_RC"\n',
+                        encoding="utf-8")
+        res = self.run_runner(137, extra={"X_RUN_LOG": str(log)})
+        self.assertEqual(res.returncode, 137)
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
 
     def test_unknown_list_is_rejected(self) -> None:
         res = self.run_runner(0, name="bogus")

@@ -12,7 +12,7 @@
   - 守りの札があれば X を開かずに終了 5。警告・ロック・本人確認・CAPTCHA の画面は札を書いて終了 4
   - 人が足されるまでの空のリストでも落ちない（結果なしの印を見たら「本当に 0 件」）
 
-終了コード: 0＝読めた（上限で切れた時も 0・記録は partial）／1＝読めなかった／4＝札を書いて止めた／5＝札があって何もしなかった
+終了コード: 0＝読めた（上限で切れた時・途中で描画の部分が落ちた時も、読めた分があれば 0・記録は partial）／1＝読めなかった／4＝札を書いて止めた／5＝札があって何もしなかった
 出力: output/x_lists/<name>/list-YYYY-MM-DD.jsonl（1 投稿×1 回＝1 行）・signals-YYYY-MM-DD.jsonl（投資だけ）・state.json（過去の回の頭と尻の番号）
 実行: docker exec xstock-vnc python3 /app/scripts/x_list_reader.py --list shinrai
 """
@@ -95,12 +95,18 @@ def stop_id_for(state: dict, read_back: int) -> Optional[int]:
     """読み直しの所（この番号以下の投稿が出たら届いた）。read_back=2 は前の前の回の頭・1 は前の回の頭.
 
     前の回が read_back 回に満たない時は、残っている一番古い回の頭まで。初めての回は None（上限まで読む）。
+    その後の回に、目指した所へ届かずに終えた回（incomplete・上限で切れた・途中で落ちた）があれば、
+    その回が目指した所（aim_id）まで戻る＝抜けた区間を次の回で取り戻す（2026-11-30 Codex 読み直し）。
     """
     runs = [r for r in state.get("runs", []) if r.get("head_id")]
     if not runs:
         return None
-    r = runs[-read_back] if len(runs) >= read_back else runs[0]
-    return int(r["head_id"])
+    i = len(runs) - read_back if len(runs) >= read_back else 0
+    stop = int(runs[i]["head_id"])
+    for r in runs[i:]:
+        if r.get("incomplete") and r.get("aim_id"):
+            stop = min(stop, int(r["aim_id"]))
+    return stop
 
 
 def has_ticker(text: str) -> bool:
@@ -132,7 +138,7 @@ def _empty_state_seen(page) -> bool:
 def read_list(page, list_id: str, stop_id: Optional[int], max_scrolls: int,
               stale_scrolls: int) -> Tuple[List[dict], Dict[str, Any]]:
     """リストを開いて、読み直しの所に届くか上限まで下へ送る."""
-    info: Dict[str, Any] = {"reached": False, "scrolls": 0, "empty": False, "end_of_list": False}
+    info: Dict[str, Any] = {"reached": False, "scrolls": 0, "empty": False, "end_of_list": False, "crashed": False}
     page.goto(f"https://x.com/i/lists/{list_id}", wait_until="domcontentloaded", timeout=45_000)
     page.wait_for_timeout(2500)
     guard.check_page(page, SCRIPT)
@@ -148,13 +154,25 @@ def read_list(page, list_id: str, stop_id: Optional[int], max_scrolls: int,
     stale = 0
     while True:
         before = len(by_id)
-        for art in page.locator("article").all():
+        try:
+            arts = page.locator("article").all()
+        except Exception as e:  # noqa: BLE001
+            if not _is_crash(e):
+                raise
+            info["crashed"] = True  # 描画の部分が落ちた＝そこまでに読んだ分を残して終える
+            break
+        for art in arts:
             try:
                 card = parse_article(art)
-            except Exception:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001
+                if _is_crash(e):
+                    info["crashed"] = True
+                    break
                 continue
             if card and card["tweet_id"] not in by_id:
                 by_id[card["tweet_id"]] = card
+        if info["crashed"]:
+            break
         # 届いたかは「その人の投稿」だけで見る（リポストは古い番号が上に来るので 1 件で誤って届いたにしない・2026-11-29 Codex 読み直し）
         own = _own_ids(by_id.values())
         if stop_id is not None and own and min(own) <= stop_id:
@@ -166,10 +184,26 @@ def read_list(page, list_id: str, stop_id: Optional[int], max_scrolls: int,
         if stale >= stale_scrolls:
             info["end_of_list"] = True  # これ以上出てこない＝リストの終わり
             break
-        page.evaluate("window.scrollBy(0, window.innerHeight * 2)")
-        info["scrolls"] += 1
-        page.wait_for_timeout(1500)
+        try:
+            page.evaluate("window.scrollBy(0, window.innerHeight * 2)")
+            info["scrolls"] += 1
+            page.wait_for_timeout(1500)
+        except Exception as e:  # noqa: BLE001
+            if not _is_crash(e):
+                raise
+            info["crashed"] = True
+            break
     return list(by_id.values()), info
+
+
+_CRASH_MARKS = ("Target crashed", "Target page, context or browser has been closed")
+
+
+def _is_crash(e: BaseException) -> bool:
+    """ページ（描画の部分）が落ちた印。2026-11-30 の信頼の試しで、長く送ると約 1 分 40 秒で
+    Page.evaluate: Target crashed になった（投資の 60 回は通った）。落ちても読んだ分は捨てない."""
+    msg = str(e)
+    return any(k in msg for k in _CRASH_MARKS)
 
 
 def _own_ids(cards) -> List[int]:
@@ -226,31 +260,44 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     from playwright.sync_api import sync_playwright  # 試しで偽物に差し替えられるように中で読む
 
-    rows: List[dict] = []
-    info: Dict[str, Any] = {}
+    code = EXIT_FAIL
     with sync_playwright() as p:
         # 隠す指定・名乗りの上書きは付けない（新しく足す便は初めから付けない）
         browser = p.chromium.launch(headless=True)
-        context = browser.new_context()
-        context.add_cookies(cookies)
-        page = context.new_page()
         try:
-            rows, info = read_list(page, str(L["list_id"]), stop_id, max_scrolls, int(L.get("stale_scrolls", 4)))
-            guard.note_target(SCRIPT, name, False, page.url)
-        except guard.XAccountDanger as e:
-            print(f"X の警告の画面（{e.kind}）。@twittora_ の自動を止めました", file=sys.stderr)
-            rec.guard = e.kind
-            rec.fail(name, f"guard_{e.kind}")
-        except _LoginWall as e:
-            print(f"ログイン画面へ転送: {e}", file=sys.stderr)
-            rec.fail(name, "login_wall")
-            if guard.confirm_login_after_wall(page, SCRIPT, name, str(e), is_wall=is_login_wall_url):
-                rec.guard = "login_redirect"
-        except Exception as e:  # noqa: BLE001
-            print(f"リストを読めなかった: {type(e).__name__}: {e}", file=sys.stderr)
-            rec.fail(name, type(e).__name__)
+            context = browser.new_context()
+            context.add_cookies(cookies)
+            page = context.new_page()
+            code = _read_and_record(page, L, name, cfg, rec, state, stop_id, max_scrolls, run_id)
         finally:
-            browser.close()
+            # 保存と 1 行の記録は済んでいる＝落ちた後の後始末で固まっても（外の時間の上限で止められても）読んだ分は残る
+            try:
+                browser.close()
+            except Exception as e:  # noqa: BLE001
+                print(f"ブラウザの後始末で誤り（記録は済み）: {type(e).__name__}: {e}", file=sys.stderr)
+    return code
+
+
+def _read_and_record(page, L: dict, name: str, cfg: dict, rec: RunRecord, state: dict,
+                     stop_id: Optional[int], max_scrolls: int, run_id: str) -> int:
+    """リストを読み、投稿・兆し・止まる所・1 行の記録まで書いて終了コードを返す（ブラウザを閉じる前に呼ぶ）."""
+    rows: List[dict] = []
+    info: Dict[str, Any] = {}
+    try:
+        rows, info = read_list(page, str(L["list_id"]), stop_id, max_scrolls, int(L.get("stale_scrolls", 4)))
+        guard.note_target(SCRIPT, name, False, page.url)
+    except guard.XAccountDanger as e:
+        print(f"X の警告の画面（{e.kind}）。@twittora_ の自動を止めました", file=sys.stderr)
+        rec.guard = e.kind
+        rec.fail(name, f"guard_{e.kind}")
+    except _LoginWall as e:
+        print(f"ログイン画面へ転送: {e}", file=sys.stderr)
+        rec.fail(name, "login_wall")
+        if guard.confirm_login_after_wall(page, SCRIPT, name, str(e), is_wall=is_login_wall_url):
+            rec.guard = "login_redirect"
+    except Exception as e:  # noqa: BLE001
+        print(f"リストを読めなかった: {type(e).__name__}: {e}", file=sys.stderr)
+        rec.fail(name, type(e).__name__)
 
     if rec.fails:
         return rec.finish(EXIT_WALL if rec.guard else EXIT_FAIL)
@@ -261,11 +308,19 @@ def main(argv: Optional[List[str]] = None) -> int:
         r.update({"list": name, "run_id": run_id, "seen_before": r["tweet_id"] in seen})
     _append_jsonl(OUT_ROOT / name / f"list-{today}.jsonl", rows)
 
+    if info.get("crashed"):
+        rec.add_cut("renderer_crash", 1)  # 途中で描画の部分が落ちた＝そこから先は読めていない
+        print(f"リスト「{L.get('label', name)}」: 途中で描画の部分が落ちた（ページ送り {info.get('scrolls', 0)} 回・"
+              f"読めた {len(rows)} 件は残す）", file=sys.stderr)
+    if info.get("crashed") and not rows:
+        rec.fail(name, "renderer_crash")
+        return rec.finish(EXIT_FAIL)
     rec.ok(name, len(rows), zero_confirmed=(bool(info.get("empty")) if not rows else None))
     rec.add_pages(int(info.get("scrolls", 0)))
     if stop_id is not None and not info.get("reached") and not info.get("end_of_list"):
         rec.add_cut("list_not_reached", 1)
     rec.extra.update({"stop_id": str(stop_id) if stop_id else None, "reached": bool(info.get("reached")),
+                      "crashed": bool(info.get("crashed")),
                       "first_run": stop_id is None, "end_of_list": bool(info.get("end_of_list")),
                       "seen_again": sum(1 for r in rows if r["seen_before"]), "run_id": run_id})
 
@@ -276,9 +331,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ids = _own_ids(rows)  # 次の回の止まる所も、その人の投稿の番号で持つ
     if ids:
-        state["runs"] = (state.get("runs", []) + [{
-            "started_at": rec.started.isoformat(timespec="seconds"), "run_id": run_id,
-            "head_id": str(max(ids)), "last_id": str(min(ids)), "n": len(rows)}])[-KEEP_RUNS:]
+        run = {"started_at": rec.started.isoformat(timespec="seconds"), "run_id": run_id,
+               "head_id": str(max(ids)), "last_id": str(min(ids)), "n": len(rows)}
+        if stop_id is not None and not info.get("reached") and not info.get("end_of_list"):
+            # 目指した所へ届かずに終えた＝次の回はここまで戻る（stop_id_for）
+            run.update({"incomplete": True, "aim_id": str(stop_id)})
+        state["runs"] = (state.get("runs", []) + [run])[-KEEP_RUNS:]
         save_state(name, state)
 
     print(f"リスト「{L.get('label', name)}」: {len(rows)} 件・ページ送り {info.get('scrolls', 0)} 回・"
