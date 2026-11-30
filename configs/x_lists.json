@@ -1,9 +1,9 @@
 {
-  "_doc": "非公開リスト 2 本（信頼・投資）の読み方（P-ENV-335 案 2・2026-11-29）。list_id は X のリストの URL https://x.com/i/lists/<番号> の番号。人の追加はオーナーの手（AI は足さない）。list_id が null の間は、台本は X を開かずに skipped の 1 行だけ書いて終わる。読み直しの範囲: shinrai＝前の前の回の頭まで（2 回の間のいいねの増えで並べるため）／toushi＝前の回の頭まで。上限 max_scrolls で届かなければ「上限で切れた」に数える",
+  "_doc": "非公開リスト 2 本（信頼・投資）の読み方（P-ENV-335 案 2・2026-11-29）。list_id は X のリストの URL https://x.com/i/lists/<番号> の番号。人の追加はオーナーか、オーナーに頼まれた AI（2026-11-29 は AI が入れた）。list_id が null の間は、台本は X を開かずに skipped の 1 行だけ書いて終わる。読み直しの範囲: shinrai＝前の前の回の頭まで（2 回の間のいいねの増えで並べるため）／toushi＝前の回の頭まで。上限 max_scrolls で届かなければ「上限で切れた」に数える",
   "lists": [
-    {"name": "shinrai", "label": "信頼", "list_id": null, "youto": 2,
+    {"name": "shinrai", "label": "信頼", "list_id": "2127023352397418855", "youto": 2,
      "read_back": 2, "max_scrolls": 150, "stale_scrolls": 4},
-    {"name": "toushi", "label": "投資", "list_id": null, "youto": 5,
+    {"name": "toushi", "label": "投資", "list_id": "2127025445233443162", "youto": 5,
      "read_back": 1, "max_scrolls": 60, "stale_scrolls": 4}
   ],
   "toushi_signal": {
