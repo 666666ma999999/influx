@@ -13,7 +13,7 @@
      旧: influx-stock-algo-architecture.md §4-1 の手書き表（2026-08-14 に本ブロックへ移設・向こうはポインタ1行に） -->
 
 <!-- AUTOGEN:start(schedule) -->
-<!-- このブロックは scripts/gen_pipeline_map.py が上書きします（手で編集しない）。件数 20・生成元= git ls-files の plist / workflows -->
+<!-- このブロックは scripts/gen_pipeline_map.py が上書きします（手で編集しない）。件数 22・生成元= git ls-files の plist / workflows -->
 
 | ジョブ（Label / workflow） | いつ動くか | 入口 | 定義ファイル |
 |---|---|---|---|
@@ -36,6 +36,8 @@
 | com.influx.tob-monthly | 毎月1日 07:30／毎月2日 07:30／毎月3日 07:30／毎月4日 07:30／毎月5日 07:30／毎月6日 07:30／毎月7日 07:30／毎月8日 07:30／毎月9日 07:30／毎月10日 07:30 | `exec /usr/bin/python3 ~/Desktop/biz/influx/scripts/kpi_tob_candidate_score.py --forward -- …（全文は定義ファイル）` | `config/launchd/com.influx.tob-monthly.plist` |
 | com.influx.us-watchlist | 火曜 10:30 | `exec "$HOME/Desktop/biz/influx/scripts/us_watchlist_launchd.sh"` | `config/launchd/com.influx.us-watchlist.plist` |
 | com.influx.wiki-pv-watch | 火曜 09:30 | `bash ~/Desktop/biz/influx/scripts/wiki_pv_watch_run.sh` | `config/launchd/com.influx.wiki-pv-watch.plist` |
+| com.influx.x-list-shinrai | 毎日 12:20／毎日 19:40 | `bash ~/Desktop/biz/influx/scripts/x_list_run.sh shinrai` | `config/launchd/com.influx.x-list-shinrai.plist` |
+| com.influx.x-list-toushi | 毎日 06:50 | `bash ~/Desktop/biz/influx/scripts/x_list_run.sh toushi` | `config/launchd/com.influx.x-list-toushi.plist` |
 | （cron）crontab.txt | cron `30 6 * * 1` | `cd ~/Desktop/biz/influx && /usr/bin/env python3 scripts/check_inactive_accounts.py >> outp …（全文は定義ファイル）` | `scripts/scheduler/crontab.txt` |
 
 <!-- AUTOGEN:end(schedule) -->
@@ -45,7 +47,7 @@
 | 系統 | ジョブ | 機能マップ（正本） |
 |---|---|---|
 | **株アルゴ研究** | `paper-screen` / `tob-forward` / `tob-monthly` / `edinet-tob` / `jsf-archive` / `kpi-clock-sla` / `kpi-loop-weekly` / `price-universe` / `price-watch` / `price-discover`（発見器＝X→新商品名の候補キュー・日曜・水曜 10:40〔2026-10-04 P-INF-29 で週 2 便〕・2026-08-30 再稼働 B-2） / `fxnia-forward` / `okasira-forward`（同スクリプト共用・2026-08-29 P-INF-07） / `research-weekly`（凍結34アカウントの週次勝率リサーチ＝収集→抽出→取込→採点を無人で1周・2026-09-12 に P3 仕様へ・09-13 ロード） | `influx-stock-algo-architecture.md` |
-| **X収集基盤** | `us-watchlist`（インフルエンサー投稿の週次収集・**2026-08-29 に株アルゴ側から移動**＝実体は `recollect_account.py` による X 収集で、保存先も `data/influencer_candidates/`）／`sedori-trend`（語の収集系）／※ `xbuzz-*` は **claude-env 側の launchd から influx のスクリプトを叩く**（定義は `~/.claude/launchd/`） | `influx-architecture.md` |
+| **X収集基盤** | `us-watchlist`（インフルエンサー投稿の週次収集・**2026-08-29 に株アルゴ側から移動**＝実体は `recollect_account.py` による X 収集で、保存先も `data/influencer_candidates/`）／`sedori-trend`（語の収集系）／`x-list-shinrai`・`x-list-toushi`（X の非公開リスト「信頼」1 日 2 回・「投資」1 日 1 回を読む・2026-11-30 plist 作成・**未登録**＝読み込みはオーナー・P-ENV-335 案 2）／※ `xbuzz-*` は **claude-env 側の launchd から influx のスクリプトを叩く**（定義は `~/.claude/launchd/`） | `influx-architecture.md` |
 
 ## 3. 依存と順序（人が書く）
 
