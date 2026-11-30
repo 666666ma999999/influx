@@ -121,7 +121,7 @@ flowchart LR
 | ニュース供給ショック | `scripts/news_shock_eval.py`（分割補正は価格レーンと同じ `jq_fetch.split_scale`・カレンダーで走査の欠けを検査して保留・既存行は `evaluation_correction`＝2026-10-04。`--report` で成績表を表示＝ v2 の全発火と v3〈掲載 2 日以内〉の 2 表・台帳に書かない＝2026-10-12） | `data/news_shock/news_log.jsonl` |
 | 品薄予兆（P-INF-43 b） | `scripts/presign_forward_eval.py`（① の計器= flea_panel / price_universe の値・判定表と合格線は `configs/presign_forward.json`・冪等） | `data/shortage_presign/forward_eval.jsonl`（発火の入力= `data/wiki_pv_watch/ledger.jsonl`・`data/news_shock/presign_log.jsonl`。`news_log.jsonl` には書かない） |
 | インフルエンサー（fxnia） | `scripts/fxnia_forward_eval.py` | `data/influencer_candidates/forward/` |
-| インフルエンサー（okasira_kanki・2026-08-29 追加・P-INF-07） | 同上（`fxnia_forward_launchd.sh` を `FWD_ACCOUNT/FWD_START/FWD_LABEL` で共用） | `data/influencer_candidates/forward/okasira_kanki.json`・台帳 `output/influencer_candidates/okasira_forward_ledger.tsv`（監視開始 2026-08-30） |
+| インフルエンサー（okasira_kanki・2026-08-29 追加・P-INF-07・**2026-11-30 止める**＝アカウントが無くなり 0 件の週が続いた・オーナー「外す」・週の集計は台帳に残る） | 同上（`fxnia_forward_launchd.sh` を `FWD_ACCOUNT/FWD_START/FWD_LABEL` で共用） | `data/influencer_candidates/forward/okasira_kanki.json`・台帳 `output/influencer_candidates/okasira_forward_ledger.tsv`（監視開始 2026-08-30） |
 
 ⚠️ **台帳は append-only**（過去行を書き換えない・取り消しも新しい行）。レーンを増やす時はこの表に1行足す。
 
