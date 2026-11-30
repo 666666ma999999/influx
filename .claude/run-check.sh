@@ -81,7 +81,9 @@ else
   elif [ "$ran" = 0 ]; then
     echo "NG 一括テストが 0 件（テストが見つからない）"; ng=1
   fi
-  failed=$(printf '%s\n' "$out" | sed -nE 's/^(FAIL|ERROR): //p' | sort -u)
+  # unittest の失敗の行は「FAIL: 名前 (点つきの場所)」で始まる形だけを数える（サブテストの後ろの [msg]・(param=1) も含む）。試しの中の台本が標準エラーに出す
+  # 「ERROR: …」の文（例: x_search_collect_twittora の壁の 1 行）を落ちたテストと読み違えない（2026-11-30）
+  failed=$(printf '%s\n' "$out" | sed -nE 's/^(FAIL|ERROR): ([^ ()]+ \([^ ()]+\)( .*)?)$/\2/p' | sort -u)
   while IFS= read -r t; do
     [ -n "$t" ] || continue
     if printf '%s\n' "$KNOWN" | grep -qxF "$t"; then echo "既知の失敗（未修理）: $t"; else echo "NG テスト: $t"; ng=1; fi
