@@ -29,8 +29,8 @@
     {"job": "com.masa.x-keywords-weekly", "youto": 2, "michi": "C", "name": "検索語の台帳（週 1）",
      "times": [{"weekday": 6, "hour": 10, "minute": 0}], "grace_min": 240,
      "evidence": "run_log", "scripts": ["fetch_bookmarks", "bookmarks_keyword_digest_collect_browser"]},
-    {"job": "x-list-shinrai", "youto": 2, "michi": "C", "kind": "atarashii", "name": "リスト「信頼」",
-     "times": [], "registered": false, "grace_min": 120,
+    {"job": "com.influx.x-list-shinrai", "youto": 2, "michi": "C", "kind": "atarashii", "name": "リスト「信頼」",
+     "times": [{"hour": 12, "minute": 20}, {"hour": 19, "minute": 40}], "registered": false, "grace_min": 120,
      "evidence": "run_log", "scripts": ["x_list_reader"], "targets": ["shinrai"]},
     {"job": "com.masa.pokeca-x-2h", "youto": 3, "michi": "Y", "name": "客の声（2 時間おき・53 語）",
      "interval_sec": 7200, "per_day": 12, "grace_min": 150,
@@ -59,8 +59,8 @@
     {"job": "com.influx.research-weekly", "youto": 5, "michi": "C", "name": "週 1 のリサーチ（34 口座）",
      "times": [{"weekday": 6, "hour": 9, "minute": 0}], "grace_min": 720,
      "evidence": "research_log", "log": "~/Library/Logs/influx-research-weekly.log"},
-    {"job": "x-list-toushi", "youto": 5, "michi": "C", "kind": "atarashii", "name": "リスト「投資」",
-     "times": [], "registered": false, "grace_min": 120,
+    {"job": "com.influx.x-list-toushi", "youto": 5, "michi": "C", "kind": "atarashii", "name": "リスト「投資」",
+     "times": [{"hour": 6, "minute": 50}], "registered": false, "grace_min": 120,
      "evidence": "run_log", "scripts": ["x_list_reader"], "targets": ["toushi"]}
   ]
 }

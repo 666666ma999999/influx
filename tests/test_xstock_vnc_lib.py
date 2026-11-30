@@ -223,5 +223,52 @@ class XpriceWatchRunnerTest(unittest.TestCase):
         self.assertIn("osascript", self.call_log.read_text(encoding="utf-8"))
 
 
+class XListRunnerTest(unittest.TestCase):
+    """x_list_run.sh: 打ち直すのは 1 の時だけ・ほかの終了コードはそのまま返して知らせる（P-ENV-335 2026-11-30）。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.bin = Path(self._tmp.name) / "bin"
+        self.bin.mkdir()
+        self.call_log = Path(self._tmp.name) / "calls.log"
+        self.call_log.touch()
+        (self.bin / "osascript").write_text(PASSTHRU_STUB.format(name="osascript"), encoding="utf-8")
+        fake = self.bin / "fake_reader"
+        fake.write_text('#!/bin/bash\necho "reader $*" >> "$CALL_LOG"\nexit "$FAKE_RC"\n', encoding="utf-8")
+        for f in self.bin.iterdir():
+            f.chmod(0o755)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def run_runner(self, rc: int, name: str = "toushi") -> subprocess.CompletedProcess:
+        env = {
+            **os.environ,
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "CALL_LOG": str(self.call_log),
+            "XSTOCK_SKIP_ENSURE": "1",
+            "RETRY_SLEEP_SEC": "0",
+            "FAKE_RC": str(rc),
+            "READ_CMD": f"{self.bin / 'fake_reader'} --list {name}",
+        }
+        return subprocess.run(["bash", str(REPO / "scripts" / "x_list_run.sh"), name],
+                              capture_output=True, text=True, env=env, timeout=60)
+
+    def test_retry_only_on_1(self) -> None:
+        for rc, want_calls, want_notify in ((0, 1, 0), (1, 2, 1), (3, 1, 1), (4, 1, 1), (5, 1, 1)):
+            with self.subTest(rc=rc):
+                self.call_log.write_text("", encoding="utf-8")
+                res = self.run_runner(rc)
+                log = self.call_log.read_text(encoding="utf-8")
+                self.assertEqual(res.returncode, rc)
+                self.assertEqual(log.count("reader "), want_calls)
+                self.assertEqual(log.count("osascript "), want_notify)
+
+    def test_unknown_list_is_rejected(self) -> None:
+        res = self.run_runner(0, name="bogus")
+        self.assertEqual(res.returncode, 2)
+        self.assertNotIn("reader ", self.call_log.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
