@@ -46,7 +46,7 @@
 
 | 系統 | ジョブ | 機能マップ（正本） |
 |---|---|---|
-| **株アルゴ研究** | `paper-screen` / `tob-forward` / `tob-monthly` / `edinet-tob` / `jsf-archive` / `kpi-clock-sla` / `kpi-loop-weekly` / `price-universe` / `price-watch` / `price-discover`（発見器＝X→新商品名の候補キュー・日曜・水曜 10:40〔2026-10-04 P-INF-29 で週 2 便〕・2026-08-30 再稼働 B-2） / `fxnia-forward` / `okasira-forward`（同スクリプト共用・2026-08-29 P-INF-07） / `research-weekly`（凍結34アカウントの週次勝率リサーチ＝収集→抽出→取込→採点を無人で1周・2026-09-12 に P3 仕様へ・09-13 ロード） | `influx-stock-algo-architecture.md` |
+| **株アルゴ研究** | `paper-screen` / `tob-forward` / `tob-monthly` / `edinet-tob` / `jsf-archive` / `kpi-clock-sla` / `kpi-loop-weekly` / `price-universe` / `price-watch` / `price-discover`（発見器＝X→新商品名の候補キュー・日曜・水曜 10:40〔2026-10-04 P-INF-29 で週 2 便〕・2026-08-30 再稼働 B-2） / `fxnia-forward` / `okasira-forward`（同スクリプト共用・2026-08-29 P-INF-07・**2026-11-30 停止**＝アカウントが無くなった・launchd から外し済み・repo の plist は記録として残す） / `research-weekly`（凍結34アカウントの週次勝率リサーチ＝収集→抽出→取込→採点を無人で1周・2026-09-12 に P3 仕様へ・09-13 ロード） | `influx-stock-algo-architecture.md` |
 | **X収集基盤** | `us-watchlist`（インフルエンサー投稿の週次収集・**2026-08-29 に株アルゴ側から移動**＝実体は `recollect_account.py` による X 収集で、保存先も `data/influencer_candidates/`）／`sedori-trend`（語の収集系）／`x-list-shinrai`・`x-list-toushi`（X の非公開リスト「信頼」1 日 2 回・「投資」1 日 1 回を読む・2026-11-30 plist 作成・**未登録**＝読み込みはオーナー・P-ENV-335 案 2）／※ `xbuzz-*` は **claude-env 側の launchd から influx のスクリプトを叩く**（定義は `~/.claude/launchd/`） | `influx-architecture.md` |
 
 ## 3. 依存と順序（人が書く）
