@@ -15,16 +15,20 @@ taisyaku.jp は最新 1 営業日分のみを常に同一 URL で上書き配信
 依存はすべて標準ライブラリ。pip install は一切不要（launchd からホスト
 python3 で直接実行するため）。
 
-通信の切れた晩の待ち（2026-12-01 追加）: その回の全データセットが通信の失敗
-（名前の引き当て・つながらない・時間切れ）で落ちた時だけ、NET_WAIT_SECONDS 秒おきに
-最大 NET_WAIT_MAX 回（既定 5 分×12 回＝約 1 時間）待ち、1 件だけ軽く確かめ（HEAD・1 回）、
-通れば全データセットを取り直す。1 件でも取れた回と、通信以外の失敗（404・形の変更・保存の
-失敗）を含む回は今までどおり待たない。Mac の通信が数十分切れた晩に 4 種とも取り損ね、翌朝の
-点検（kpi_clock_sla.py）が FAIL になっていた（2026-07〜12 に 7 回）。取り先は同じ URL を
-上書きするため、翌日の便では「その晩の版」を取り戻せない。待ちと取り直しは archive_log.jsonl に
-dataset=None の行（net_wait / net_probe_fail / net_recovered / net_giveup）と、取り直しの行の
-"round"（何回目の待ちの後か）で残る。点検は dataset=None の行を数えず、同じ run_id の中では
-データセットごとに最後の行を見る＝取り直しが通れば点検も通る。
+通信の切れた晩の待ち（2026-12-01 追加・12-02 に一部だけ落ちた回へ広げた）: その回に落ちた
+データセットが 1 つ以上あり、落ちたものが全部通信の失敗（名前の引き当て・つながらない・時間切れ）の
+時は、取れたデータセットがあっても、NET_WAIT_SECONDS 秒おきに最大 NET_WAIT_MAX 回（既定 5 分×12 回
+＝約 1 時間）待ち、最初に落ちたデータセットの URL を 1 回だけ軽く確かめ（HEAD）、通れば落ちたものだけを
+取り直す（取れたものはもう一度取らない・結果はデータセットごとに最新に置き換える）。取り直しの後もまだ
+落ちているものが全部通信の失敗なら、残りの回数で待ちを続ける（その時も落ちているものだけ取り直す）。
+落ちたものに通信以外の失敗（404・形の変更・保存の失敗）が 1 つでも混ざる回は今までどおり待たない。
+Mac の通信が切れた晩の取り損ねで翌朝の点検（kpi_clock_sla.py）が FAIL になった 7 回（2026-07〜12・
+4 種とも落ちた 4 回・始まって約 60 秒の切れで最初の meigara だけ落ちた 3 回）を防ぐため。取り先は同じ
+URL を上書きするが、困るのは主に翌朝の点検の不合格の知らせ（その晩の版が次の回と違う日もある）。
+待ちと取り直しは archive_log.jsonl に dataset=None の行（net_wait / net_probe_fail / net_recovered /
+net_giveup・net_wait には落ちたものの名前の並び "failed"）と、取り直しの行の "round"（何回目の待ちの
+後か）で残る。点検は dataset=None の行を数えず、同じ run_id の中ではデータセットごとに最後の行を見る
+＝取り直しが通れば点検も通る。
 
 Usage:
     python3 scripts/jsf_daily_archive.py                     # 全データセット取得
@@ -444,11 +448,14 @@ def run_round(targets: list[str], run_id: str, round_no: int = 0) -> list[dict]:
     return results
 
 
-def all_network_errors(results: list[dict]) -> bool:
-    """その回の全データセットが通信の失敗で落ちたか（1 件でも取れた・通信以外の失敗があれば False）。"""
-    return bool(results) and all(
-        r.get("status") == "error" and r.get("error_kind") == "network" for r in results
-    )
+def failures_all_network(results: list[dict]) -> bool:
+    """落ちた（status=error）データセットが 1 つ以上あり、落ちたものが全部通信の失敗か。
+
+    取れたデータセットがあっても True（一部だけ落ちた一時の切れも待つ）。落ちたものに通信以外の失敗
+    （404・503・URL の誤り・保存の失敗など）が 1 つでも混ざれば False（今までどおり待たない）。
+    """
+    failed = [r for r in results if r.get("status") == "error"]
+    return bool(failed) and all(r.get("error_kind") == "network" for r in failed)
 
 
 def _error_summary(results: list[dict]) -> Optional[str]:
@@ -457,30 +464,35 @@ def _error_summary(results: list[dict]) -> Optional[str]:
 
 
 def wait_and_retry(
-    targets: list[str],
     run_id: str,
     results: list[dict],
     wait_seconds: float = NET_WAIT_SECONDS,
     max_attempts: int = NET_WAIT_MAX,
 ) -> list[dict]:
-    """全データセットが通信の失敗で落ちた時だけ、間を空けて 1 件確かめ、通れば全部を取り直す。
+    """落ちたデータセットが全部通信の失敗の時だけ、間を空けて 1 件確かめ、通れば落ちたものだけを取り直す。
 
-    wait_seconds 秒待つ → probe_network で 1 件だけ確かめる → 通れば全データセットを取り直す
-    （取り直しがまた全部通信の失敗なら、残りの回数で待ちを続ける）。max_attempts 回で打ち切り、
-    最後の結果をそのまま返す（今までどおり error・終了コード 1）。1 件でも取れた・通信以外の
-    失敗を含む結果では待たない（results をそのまま返す）。
+    wait_seconds 秒待つ → probe_network で、その時に落ちているもののうち取る順で最初の物（最初の待ちでは
+    その回で最初に落ちたもの）の URL を 1 回だけ確かめる → 通れば落ちているものだけを取り直し、結果は
+    データセットごとに最新に置き換える（取れたものはもう一度取らない＝取り先への要求を増やさない）。
+    取り直しの後もまだ落ちているものが全部通信の失敗なら、残りの回数で待ちを続ける。max_attempts 回で
+    打ち切り、最後の結果をそのまま返す（落ちたものは error のまま・終了コードは main の決まりのまま）。
+    落ちたものが無い・通信以外の失敗を含む結果では待たない（results をそのまま返す）。
     """
+    results = list(results)
     attempt = 0
     reason = _error_summary(results)
-    probe_dataset = targets[0]
-    while all_network_errors(results) and attempt < max_attempts:
+    while failures_all_network(results) and attempt < max_attempts:
         attempt += 1
+        failed_idx = [i for i, r in enumerate(results) if r.get("status") == "error"]
+        failed = [results[i]["dataset"] for i in failed_idx]
+        names = "・".join(failed)
+        probe_dataset = failed[0]
         _log_run_event(
             run_id, "net_wait", error=reason,
-            attempt=attempt, max_attempts=max_attempts, wait_seconds=wait_seconds,
+            attempt=attempt, max_attempts=max_attempts, wait_seconds=wait_seconds, failed=failed,
         )
         print(
-            f"[net] {now_jst():%H:%M:%S} 全 {len(results)} 種が通信の失敗 → {wait_seconds:g} 秒待って "
+            f"[net] {now_jst():%H:%M:%S} 落ちた {len(failed)} 種（{names}）が全部通信の失敗 → {wait_seconds:g} 秒待って "
             f"1 件（{probe_dataset}）だけ確かめる（{attempt}/{max_attempts} 回目）",
             flush=True,
         )
@@ -492,12 +504,18 @@ def wait_and_retry(
             print(f"[net] {now_jst():%H:%M:%S} まだ通らない: {detail}", flush=True)
             continue
         _log_run_event(run_id, "net_recovered", attempt=attempt, probe=detail)
-        print(f"[net] {now_jst():%H:%M:%S} 通った（{detail}）→ 全 {len(targets)} 種を取り直す", flush=True)
-        results = run_round(targets, run_id, attempt)
+        print(f"[net] {now_jst():%H:%M:%S} 通った（{detail}）→ 落ちた {len(failed)} 種（{names}）だけ取り直す", flush=True)
+        for i, record in zip(failed_idx, run_round(failed, run_id, attempt)):
+            results[i] = record
         reason = _error_summary(results)
-    if attempt and all_network_errors(results):
+    if attempt and failures_all_network(results):
+        still = [r["dataset"] for r in results if r.get("status") == "error"]
         _log_run_event(run_id, "net_giveup", error=reason, attempt=attempt, max_attempts=max_attempts)
-        print(f"[net] {now_jst():%H:%M:%S} {attempt} 回待っても通らない → error のまま終える", flush=True)
+        print(
+            f"[net] {now_jst():%H:%M:%S} {attempt} 回待っても通らない → 落ちた {len(still)} 種"
+            f"（{'・'.join(still)}）は error のまま終える",
+            flush=True,
+        )
     return results
 
 
@@ -528,7 +546,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--net-wait-seconds", type=float,
         default=_env_number("JSF_NET_WAIT_SECONDS", NET_WAIT_SECONDS, float),
-        help=f"全データセットが通信の失敗で落ちた時の待ちの間（秒・既定 {NET_WAIT_SECONDS}・環境変数 JSF_NET_WAIT_SECONDS）",
+        help=f"落ちたデータセットが全部通信の失敗の時の待ちの間（秒・既定 {NET_WAIT_SECONDS}・環境変数 JSF_NET_WAIT_SECONDS）",
     )
     parser.add_argument(
         "--net-wait-max", type=int,
@@ -553,7 +571,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     results = run_round(targets, run_id)
     results = wait_and_retry(
-        targets, run_id, results,
+        run_id, results,
         wait_seconds=max(0.0, args.net_wait_seconds),
         max_attempts=max(0, args.net_wait_max),
     )

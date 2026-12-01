@@ -1,15 +1,17 @@
 """日証金の日次取り込み `scripts/jsf_daily_archive.py` の「通信の切れた晩の待ち」の試験（unittest・ネット不要）。
 
-2026-12-01 追加の決まり: その回の全データセットが通信の失敗（名前の引き当て・つながらない・時間切れ）で
-落ちた時だけ、5 分おき最大 12 回（約 1 時間）待って 1 件だけ軽く確かめ（HEAD）、通れば全部を取り直す。
+2026-12-01 追加・12-02 に広げた決まり: その回に落ちたデータセットが 1 つ以上あり、落ちたものが全部通信の失敗
+（名前の引き当て・つながらない・時間切れ）の時は、取れたものがあっても、5 分おき最大 12 回（約 1 時間）待って
+最初に落ちたものの URL を 1 回だけ軽く確かめ（HEAD）、通れば落ちたものだけを取り直す。
 確かめる事:
   (a) 全部が通信の失敗 → 待ってやり直して通る（翌朝の点検 kpi_clock_sla.check_archive_log も通る）
   (b) 全部が通信の失敗のまま → 決めた回数（既定 12）で止まり、今までどおり error・終了コード 1（点検は FAIL のまま）
-  (c) 一部だけ失敗 → 待たない
-  (d) 通信以外の失敗（404 など）→ 待たない（通信の失敗と混ざった回も待たない）
+  (c) 一部だけ通信の失敗（取れた種がある）→ 待って、落ちた種だけ取り直す（取れた種は取り直さない・確かめは最初に
+      落ちた種の URL・取り直しでまだ落ちている種だけ待ちを続ける・上限まで続けば net_giveup で終了 0）
+  (d) 通信以外の失敗（404 など）→ 待たない（通信の失敗と混ざった回も、取れた種がある回も待たない）
 ほか: 取り直しがまた全部通信の失敗なら残りの回数で待ち続ける／環境変数で待ちを短くできる／0 回なら今までどおり／
---probe は何も書かない／通信の失敗の見分け。urlopen を偽物にし、本物の名前の引き当てと接続は呼ばれたら落とす
-（ネットにつながない）。時刻は取り損ねた晩（2026-11-30 19:30 JST）に固定する。
+通信が正常な晩は待たない／--probe は何も書かない／通信の失敗の見分け。urlopen を偽物にし、本物の名前の引き当てと
+接続は呼ばれたら落とす（ネットにつながない）。時刻は取り損ねた晩（2026-11-30 19:30 JST）に固定する。
 実行: docker compose run --rm -v "$PWD/tests:/app/tests" xstock python -m unittest tests.test_jsf_daily_archive_net_wait -v
 """
 from __future__ import annotations
@@ -70,12 +72,15 @@ class FakeNet:
 
     head_ok: HEAD への答えの並び（True=取り先が 200 で答える／False=名前の引き当ての失敗）。尽きたら False。
     get_ok_after: HEAD が何回通ったら GET が通るか（0=最初から通る・None=ずっと通らない）。
+    offline_until: データセットごとの get_ok_after（{"meigara": 1}＝meigara だけ HEAD が 1 回通るまで GET が
+        名前の引き当てで落ちる。ここに無いデータセットは get_ok_after に従う）。
     dns_fail: いつも名前の引き当てで落とすデータセット。http404: いつも 404 で落とすデータセット。
     """
 
-    def __init__(self, head_ok=(), get_ok_after=None, dns_fail=(), http404=()):
+    def __init__(self, head_ok=(), get_ok_after=None, dns_fail=(), http404=(), offline_until=None):
         self.head_ok = list(head_ok)
         self.get_ok_after = get_ok_after
+        self.offline_until = dict(offline_until or {})
         self.dns_fail = set(dns_fail)
         self.http404 = set(http404)
         self.heads_passed = 0
@@ -92,13 +97,24 @@ class FakeNet:
             raise urllib.error.URLError(DNS_ERROR)
         if dataset in self.http404:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
-        online = self.get_ok_after is not None and self.heads_passed >= self.get_ok_after
+        if dataset in self.offline_until:
+            online = self.heads_passed >= self.offline_until[dataset]
+        else:
+            online = self.get_ok_after is not None and self.heads_passed >= self.get_ok_after
         if dataset in self.dns_fail or not online:
             raise urllib.error.URLError(DNS_ERROR)
         return FakeResp(csv_body(dataset, RUN_AT.date()))
 
-    def count(self, method: str) -> int:
-        return sum(1 for m, _ in self.calls if m == method)
+    def count(self, method: str, dataset=None) -> int:
+        return sum(1 for m, d in self.calls if m == method and (dataset is None or d == dataset))
+
+    def gets_by_dataset(self) -> dict:
+        """データセットごとの GET の回数（取り先への要求の数＝取れた種を取り直していない事の確かめ）。"""
+        return {d: self.count("GET", d) for d in ALL}
+
+    def heads(self) -> list:
+        """HEAD（確かめ）を送った先の並び。"""
+        return [d for m, d in self.calls if m == "HEAD"]
 
 
 class NetWaitTest(unittest.TestCase):
@@ -146,6 +162,14 @@ class NetWaitTest(unittest.TestCase):
 
     def dataset_records(self) -> list[dict]:
         return [r for r in self.records() if r["dataset"] is not None]
+
+    def last_by_dataset(self) -> dict:
+        """データセットごとの最後の行（点検 kpi_clock_sla と同じ読み方）。"""
+        return {r["dataset"]: r for r in self.dataset_records()}
+
+    def net_wait_failed(self) -> list:
+        """net_wait の行ごとの落ちた種の並び（"failed"）。"""
+        return [r["failed"] for r in self.records() if r["status"] == "net_wait"]
 
     def net_events(self) -> list[str]:
         return [r["status"] for r in self.records() if r["dataset"] is None and r["status"] != "run_start"]
@@ -195,17 +219,73 @@ class NetWaitTest(unittest.TestCase):
         self.assertIn("Errno 8", giveup["error"])
         self.assertFalse(kpi_clock_sla.check_archive_log(NEXT_MORNING).ok)
 
-    def test_c_partial_failure_does_not_wait(self):
-        """(c) 一部だけ失敗（meigara だけ名前の引き当ての失敗）→ 待たない・確かめもしない。"""
-        net = FakeNet(get_ok_after=0, dns_fail={"meigara"})
+    def test_c_partial_network_failure_retries_only_failed(self):
+        """(c) 最初の meigara だけ通信の失敗（07-20・08-20・11-05 の晩の形）→ 待って meigara の URL を確かめ、通ったら
+        meigara だけ取り直す（取れた 3 種は取り直さない）。終了 0・種ごとの最後の行が全部取れた・翌朝の点検も通る。"""
+        net = FakeNet(head_ok=[True], get_ok_after=0, offline_until={"meigara": 1})
         rc = self.run_main(net, "--net-wait-seconds", "0.01")
-        self.assertEqual(rc, 0)  # 今までどおり（1 件でも取れたら 0）
-        self.assertEqual(self.net_events(), [])
-        self.assertEqual(self.net_sleeps(), [])
-        self.assertEqual(net.count("HEAD"), 0)
-        by = {r["dataset"]: r for r in self.dataset_records()}
-        self.assertEqual((by["meigara"]["status"], by["meigara"]["error_kind"]), ("error", "network"))
-        self.assertEqual([by[d]["status"] for d in ALL if d != "meigara"], ["saved"] * 3)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), ["net_wait", "net_recovered"])
+        self.assertEqual(self.net_sleeps(), [0.01])
+        self.assertEqual(self.net_wait_failed(), [["meigara"]])
+        self.assertEqual(net.heads(), ["meigara"])
+        # 1 巡目は meigara 4 試行＋3 種 1 回ずつ・取り直しは meigara 1 回だけ
+        self.assertEqual(net.gets_by_dataset(), {"meigara": 4 + 1, "seigenichiran": 1, "shina": 1, "zandaka": 1})
+        rows = [(r["dataset"], r["status"], r.get("round")) for r in self.dataset_records()]
+        self.assertEqual(rows, [("meigara", "error", None)] + [(d, "saved", None) for d in ALL[1:]] + [("meigara", "saved", 1)])
+        self.assertEqual({d: r["status"] for d, r in self.last_by_dataset().items()}, {d: "saved" for d in ALL})
+        self.assertIn("落ちた 1 種（meigara）が全部通信の失敗", self.stdout)
+        self.assertIn("落ちた 1 種（meigara）だけ取り直す", self.stdout)
+        res = kpi_clock_sla.check_archive_log(NEXT_MORNING)
+        self.assertTrue(res.ok, res.detail)
+
+    def test_c_partial_network_failure_gives_up_after_max(self):
+        """(c) 一部だけの通信の失敗が上限まで続く → 既定の 12 回で net_giveup。取れた種があるので終了 0（点検は FAIL のまま）。"""
+        net = FakeNet(get_ok_after=0, dns_fail={"meigara"})
+        rc = self.run_main(net, "--net-wait-seconds", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), ["net_wait", "net_probe_fail"] * 12 + ["net_giveup"])
+        self.assertEqual(self.net_sleeps(), [0.0] * 12)
+        self.assertEqual(self.net_wait_failed(), [["meigara"]] * 12)
+        self.assertEqual(net.heads(), ["meigara"] * 12)
+        self.assertEqual(net.gets_by_dataset(), {"meigara": 4, "seigenichiran": 1, "shina": 1, "zandaka": 1})
+        self.assertEqual(len(self.dataset_records()), 4)  # 確かめが通らないので取り直しは無い
+        giveup = self.records()[-1]
+        self.assertEqual((giveup["status"], giveup["attempt"], giveup["max_attempts"]), ("net_giveup", 12, 12))
+        self.assertIn("Errno 8", giveup["error"])
+        self.assertIn("落ちた 1 種（meigara）は error のまま終える", self.stdout)
+        self.assertFalse(kpi_clock_sla.check_archive_log(NEXT_MORNING).ok)
+
+    def test_c_all_fail_then_two_recover_waits_for_the_rest(self):
+        """(c) 4 種とも通信の失敗 → 1 回目の取り直しで 2 種（meigara・seigenichiran）取れ、2 種（shina・zandaka）はまだ
+        通信の失敗 → その 2 種だけ待ちを続け（確かめは shina の URL）、2 回目で取れる。終了 0・翌朝の点検も通る。"""
+        net = FakeNet(head_ok=[True, True], offline_until={"meigara": 1, "seigenichiran": 1, "shina": 2, "zandaka": 2})
+        rc = self.run_main(net, "--net-wait-seconds", "0.01")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), ["net_wait", "net_recovered", "net_wait", "net_recovered"])
+        self.assertEqual(self.net_wait_failed(), [ALL, ["shina", "zandaka"]])
+        self.assertEqual(net.heads(), ["meigara", "shina"])
+        self.assertEqual(net.gets_by_dataset(), {"meigara": 4 + 1, "seigenichiran": 4 + 1, "shina": 4 + 4 + 1, "zandaka": 4 + 4 + 1})
+        rows = [(r["dataset"], r["status"], r.get("round")) for r in self.dataset_records()]
+        self.assertEqual(rows[:4], [(d, "error", None) for d in ALL])
+        self.assertEqual(rows[4:], [
+            ("meigara", "saved", 1), ("seigenichiran", "saved", 1), ("shina", "error", 1), ("zandaka", "error", 1),
+            ("shina", "saved", 2), ("zandaka", "saved", 2),
+        ])
+        self.assertEqual({d: r["status"] for d, r in self.last_by_dataset().items()}, {d: "saved" for d in ALL})
+        res = kpi_clock_sla.check_archive_log(NEXT_MORNING)
+        self.assertTrue(res.ok, res.detail)
+
+    def test_c_probe_goes_to_first_failed_dataset(self):
+        """(c) 確かめ（HEAD）は最初に落ちた種の URL に送る（取れた meigara ではなく、最初に落ちた seigenichiran）。"""
+        net = FakeNet(head_ok=[True], get_ok_after=0, offline_until={"seigenichiran": 1, "zandaka": 1})
+        rc = self.run_main(net, "--net-wait-seconds", "0.01")
+        self.assertEqual(rc, 0)
+        self.assertEqual(net.heads(), ["seigenichiran"])
+        self.assertEqual(self.net_wait_failed(), [["seigenichiran", "zandaka"]])
+        self.assertEqual(net.gets_by_dataset(), {"meigara": 1, "seigenichiran": 4 + 1, "shina": 1, "zandaka": 4 + 1})
+        self.assertIn("1 件（seigenichiran）だけ確かめる", self.stdout)
+        self.assertEqual({d: r["status"] for d, r in self.last_by_dataset().items()}, {d: "saved" for d in ALL})
 
     def test_d_non_network_failure_does_not_wait(self):
         """(d) 通信以外の失敗（全部 404）→ 待たずに今までどおり error・終了コード 1。"""
@@ -218,6 +298,22 @@ class NetWaitTest(unittest.TestCase):
         recs = self.dataset_records()
         self.assertEqual([(r["status"], r["error_kind"]) for r in recs], [("error", "other")] * 4)
         self.assertIn("404", recs[0]["error"])
+
+    def test_d_partial_network_and_404_does_not_wait(self):
+        """(d) 一部が通信の失敗（meigara）で一部が 404（zandaka）・残り 2 種は取れた → 落ちた種に通信以外の失敗が
+        混ざる＝待たない・確かめもしない（取れた種があるので今までどおり終了 0）。"""
+        net = FakeNet(get_ok_after=0, dns_fail={"meigara"}, http404={"zandaka"})
+        rc = self.run_main(net, "--net-wait-seconds", "0.01")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), [])
+        self.assertEqual(self.net_sleeps(), [])
+        self.assertEqual(net.count("HEAD"), 0)
+        self.assertEqual(len(self.dataset_records()), 4)  # 取り直しは無い
+        self.assertEqual(
+            {d: (r["status"], r.get("error_kind")) for d, r in self.last_by_dataset().items()},
+            {"meigara": ("error", "network"), "seigenichiran": ("saved", None), "shina": ("saved", None), "zandaka": ("error", "other")},
+        )
+        self.assertNotIn("[net]", self.stdout)
 
     def test_d_mixed_network_and_404_does_not_wait(self):
         """(d) 通信の失敗と 404 が混ざった回も「全部が通信の失敗」ではない＝待たない。"""
@@ -251,6 +347,29 @@ class NetWaitTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(self.net_sleeps(), [0.5, 0.5])
         self.assertEqual(self.net_events(), ["net_wait", "net_probe_fail", "net_wait", "net_probe_fail", "net_giveup"])
+
+    def test_normal_night_does_not_wait(self):
+        """通信が正常な晩（4 種とも取れた）→ 待たない・確かめもしない・記録は 4 行だけ（round も error_kind も無い）。"""
+        net = FakeNet(get_ok_after=0)
+        rc = self.run_main(net, "--net-wait-seconds", "0.01")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), [])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual((net.count("HEAD"), net.count("GET")), (0, 4))
+        recs = self.dataset_records()
+        self.assertEqual([(r["dataset"], r["status"]) for r in recs], [(d, "saved") for d in ALL])
+        self.assertTrue(all("round" not in r and "error_kind" not in r for r in recs))
+        self.assertNotIn("[net]", self.stdout)
+
+    def test_partial_failure_max_zero_does_not_wait(self):
+        """--net-wait-max 0 は一部だけの通信の失敗でも待たない（今までの動き・取れた種があるので終了 0）。"""
+        net = FakeNet(get_ok_after=0, dns_fail={"meigara"})
+        rc = self.run_main(net, "--net-wait-max", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), [])
+        self.assertEqual(self.net_sleeps(), [])
+        self.assertEqual(net.count("HEAD"), 0)
+        self.assertEqual(len(self.dataset_records()), 4)
 
     def test_max_zero_is_old_behavior(self):
         """--net-wait-max 0 は待たない（今までの動き）。"""
