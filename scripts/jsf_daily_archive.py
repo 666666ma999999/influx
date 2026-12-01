@@ -15,21 +15,36 @@ taisyaku.jp は最新 1 営業日分のみを常に同一 URL で上書き配信
 依存はすべて標準ライブラリ。pip install は一切不要（launchd からホスト
 python3 で直接実行するため）。
 
+通信の切れた晩の待ち（2026-12-01 追加）: その回の全データセットが通信の失敗
+（名前の引き当て・つながらない・時間切れ）で落ちた時だけ、NET_WAIT_SECONDS 秒おきに
+最大 NET_WAIT_MAX 回（既定 5 分×12 回＝約 1 時間）待ち、1 件だけ軽く確かめ（HEAD・1 回）、
+通れば全データセットを取り直す。1 件でも取れた回と、通信以外の失敗（404・形の変更・保存の
+失敗）を含む回は今までどおり待たない。Mac の通信が数十分切れた晩に 4 種とも取り損ね、翌朝の
+点検（kpi_clock_sla.py）が FAIL になっていた（2026-07〜12 に 7 回）。取り先は同じ URL を
+上書きするため、翌日の便では「その晩の版」を取り戻せない。待ちと取り直しは archive_log.jsonl に
+dataset=None の行（net_wait / net_probe_fail / net_recovered / net_giveup）と、取り直しの行の
+"round"（何回目の待ちの後か）で残る。点検は dataset=None の行を数えず、同じ run_id の中では
+データセットごとに最後の行を見る＝取り直しが通れば点検も通る。
+
 Usage:
     python3 scripts/jsf_daily_archive.py                     # 全データセット取得
     python3 scripts/jsf_daily_archive.py --datasets zandaka shina
     python3 scripts/jsf_daily_archive.py --status             # 直近実行サマリー表示
+    python3 scripts/jsf_daily_archive.py --probe              # 1 件だけ軽く確かめる（HEAD・何も書かない）
+    python3 scripts/jsf_daily_archive.py --net-wait-seconds 0.01 --net-wait-max 2   # 待ちを短くする（試験用）
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import datetime
+import errno
 import gzip
 import hashlib
 import io
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -53,6 +68,20 @@ TIMEOUT_SECONDS = 30
 MAX_RETRIES = 3  # 初回 + 3 リトライ = 最大 4 試行
 RETRY_INTERVAL_SECONDS = 20
 HEADER_SCAN_LIMIT = 50  # ヘッダー行探索の走査上限（安全弁）
+
+# 通信の切れた晩の待ち（2026-12-01・冒頭の説明参照）。試験では環境変数か引数で短くする。
+NET_WAIT_SECONDS = 300  # 5 分おき（環境変数 JSF_NET_WAIT_SECONDS／--net-wait-seconds）
+NET_WAIT_MAX = 12       # 最大 12 回＝約 1 時間（環境変数 JSF_NET_WAIT_MAX／--net-wait-max・0 で待たない）
+PROBE_TIMEOUT_SECONDS = 30
+# 通信の失敗とみなす OSError の番号（つながらない・時間切れ）。名前の引き当ては socket.gaierror で見る。
+NETWORK_ERRNOS = frozenset(
+    getattr(errno, name)
+    for name in (
+        "ENETDOWN", "ENETUNREACH", "ENETRESET", "ECONNABORTED", "ECONNRESET", "ENOTCONN",
+        "ETIMEDOUT", "ECONNREFUSED", "EHOSTDOWN", "EHOSTUNREACH", "EADDRNOTAVAIL",
+    )
+    if hasattr(errno, name)
+)
 
 # dataset 名 -> (URL, 日付列名 or None)
 DATASETS: dict[str, dict[str, Optional[str]]] = {
@@ -98,6 +127,52 @@ def fetch_with_retry(
             if attempt < max_retries:
                 time.sleep(retry_interval)
     raise RuntimeError(f"取得失敗（{max_retries + 1} 回試行）: {last_error}") from last_error
+
+
+def is_network_error(exc: BaseException) -> bool:
+    """通信の失敗（名前の引き当て・つながらない・時間切れ）なら True。
+
+    取り先が HTTP で答えた失敗（404・503 など）・URL の形の誤り・保存の失敗などは False
+    （待っても直らない＝今までどおり待たずに error）。fetch_with_retry の RuntimeError は
+    __cause__ に元の例外を持つので、原因の鎖（__cause__ と URLError.reason）をたどって見る。
+    """
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, urllib.error.HTTPError):
+            return False  # 取り先が答えた＝通信は通っている
+        if isinstance(cur, urllib.error.URLError):
+            if isinstance(cur.reason, BaseException):
+                cur = cur.reason
+                continue
+            return False  # 文字列の理由（unknown url type など）＝通信ではない
+        if isinstance(cur, (socket.gaierror, socket.timeout, TimeoutError, ConnectionError)):
+            return True
+        if isinstance(cur, OSError) and cur.errno in NETWORK_ERRNOS:
+            return True
+        cur = cur.__cause__
+    return False
+
+
+def probe_network(url: str, timeout: float = PROBE_TIMEOUT_SECONDS) -> tuple[bool, str]:
+    """1 件だけ軽く確かめる（HEAD・1 回だけ・本文は落とさない・何も書かない）。
+
+    Returns:
+        (通ったか, 中身)。取り先が何かしら HTTP で答えたら通った扱い（405・404 などでも通信は
+        戻っている。中身の確かめは取り直しの側で今までどおり行う）。False は通信の失敗の時だけ。
+        通信以外の例外は通った扱いにして取り直しへ進める（そこで今までどおり error になる）。
+    """
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT}, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return True, f"HTTP {getattr(resp, 'status', '?')}"
+    except urllib.error.HTTPError as e:
+        return True, f"HTTP {e.code}"
+    except Exception as e:  # noqa: BLE001 — 種類は is_network_error で分ける
+        if is_network_error(e):
+            return False, str(e)
+        return True, f"通信以外の失敗（取り直しで確かめる）: {e}"
 
 
 def normalize_date_value(value: str) -> Optional[str]:
@@ -238,20 +313,29 @@ def append_log(record: dict) -> None:
         print(f"WARN: archive_log 書き込み失敗: {e}", file=sys.stderr)
 
 
-def archive_dataset(dataset: str, run_id: str) -> dict:
-    """1データセットを取得・保存し、ログレコードを返す（失敗しても他データセットを止めない）。"""
+def archive_dataset(dataset: str, run_id: str, round_no: int = 0) -> dict:
+    """1データセットを取得・保存し、ログレコードを返す（失敗しても他データセットを止めない）。
+
+    round_no: 0=その回の最初の取り込み／1 以上=通信の待ちの後の取り直し（記録に "round" を足す）。
+    error の記録には error_kind（network=通信の失敗・other=それ以外）を足す（待つかどうかの判定に使う）。
+    """
     cfg = DATASETS[dataset]
     ts = now_jst().isoformat()
+
+    def _log(record: dict) -> dict:
+        if round_no:
+            record["round"] = round_no
+        append_log(record)
+        return record
 
     try:
         content = fetch_with_retry(cfg["url"])
     except Exception as e:
-        record = {
+        return _log({
             "run_id": run_id, "ts": ts, "dataset": dataset, "status": "error",
             "data_date": None, "bytes": None, "file": None, "error": str(e),
-        }
-        append_log(record)
-        return record
+            "error_kind": "network" if is_network_error(e) else "other",
+        })
 
     new_hash = sha256_bytes(content)
     date_column = cfg["date_column"]
@@ -267,14 +351,13 @@ def archive_dataset(dataset: str, run_id: str) -> dict:
     try:
         status, saved_path = save_dataset(DATA_ROOT / dataset, dataset, data_date, content, new_hash)
     except OSError as e:
-        record = {
+        return _log({
             "run_id": run_id, "ts": ts, "dataset": dataset, "status": "error",
             "data_date": data_date, "bytes": None, "file": None, "error": str(e),
-        }
-        append_log(record)
-        return record
+            "error_kind": "other",
+        })
 
-    record = {
+    return _log({
         "run_id": run_id,
         "ts": ts,
         "dataset": dataset,
@@ -283,9 +366,7 @@ def archive_dataset(dataset: str, run_id: str) -> dict:
         "bytes": len(content),
         "file": str(saved_path.relative_to(PROJECT_ROOT)) if saved_path else None,
         "error": None,
-    }
-    append_log(record)
-    return record
+    })
 
 
 def _read_log_records() -> list[dict]:
@@ -316,11 +397,15 @@ def print_status() -> None:
         last_run_id = records[-1]["run_id"]
         print(f"直近 run_id: {last_run_id}")
         for r in records:
-            if r["run_id"] != last_run_id or r.get("dataset") is None:
+            if r["run_id"] != last_run_id or r.get("status") == "run_start":
+                continue
+            if r.get("dataset") is None:  # 通信の待ち（net_wait など）
+                print(f"  ({r['status']}) {r['ts']} attempt={r.get('attempt')} error={r.get('error')}")
                 continue
             print(
                 f"  [{r['dataset']}] {r['ts']} status={r['status']} "
                 f"data_date={r['data_date']} file={r['file']} error={r['error']}"
+                + (f" round={r['round']}" if r.get("round") else "")
             )
 
     print()
@@ -331,34 +416,147 @@ def print_status() -> None:
         print(f"  {dataset}: {count} 件")
 
 
-def main() -> int:
+def _log_run_event(run_id: str, status: str, error: Optional[str] = None, **extra) -> None:
+    """その回全体の出来事を dataset=None の 1 行で残す（run_start と通信の待ち）。
+
+    点検（kpi_clock_sla.py・check_jsf_gaps.py）は dataset=None の行を数えないので、行を足しても判定は変わらない。
+    """
+    record = {
+        "run_id": run_id, "ts": now_jst().isoformat(), "dataset": None,
+        "status": status, "data_date": None, "bytes": None, "file": None, "error": error,
+    }
+    record.update(extra)
+    append_log(record)
+
+
+def run_round(targets: list[str], run_id: str, round_no: int = 0) -> list[dict]:
+    """targets を順に取り込み、記録を返す（round_no は archive_dataset 参照）。"""
+    results = []
+    for dataset in targets:
+        record = archive_dataset(dataset, run_id, round_no)
+        results.append(record)
+        print(
+            f"[{dataset}] status={record['status']} data_date={record['data_date']} "
+            f"file={record['file']} error={record['error']}"
+            + (f" round={round_no}" if round_no else ""),
+            flush=True,
+        )
+    return results
+
+
+def all_network_errors(results: list[dict]) -> bool:
+    """その回の全データセットが通信の失敗で落ちたか（1 件でも取れた・通信以外の失敗があれば False）。"""
+    return bool(results) and all(
+        r.get("status") == "error" and r.get("error_kind") == "network" for r in results
+    )
+
+
+def _error_summary(results: list[dict]) -> Optional[str]:
+    errors = sorted({r["error"] for r in results if r.get("error")})
+    return " / ".join(errors) if errors else None
+
+
+def wait_and_retry(
+    targets: list[str],
+    run_id: str,
+    results: list[dict],
+    wait_seconds: float = NET_WAIT_SECONDS,
+    max_attempts: int = NET_WAIT_MAX,
+) -> list[dict]:
+    """全データセットが通信の失敗で落ちた時だけ、間を空けて 1 件確かめ、通れば全部を取り直す。
+
+    wait_seconds 秒待つ → probe_network で 1 件だけ確かめる → 通れば全データセットを取り直す
+    （取り直しがまた全部通信の失敗なら、残りの回数で待ちを続ける）。max_attempts 回で打ち切り、
+    最後の結果をそのまま返す（今までどおり error・終了コード 1）。1 件でも取れた・通信以外の
+    失敗を含む結果では待たない（results をそのまま返す）。
+    """
+    attempt = 0
+    reason = _error_summary(results)
+    probe_dataset = targets[0]
+    while all_network_errors(results) and attempt < max_attempts:
+        attempt += 1
+        _log_run_event(
+            run_id, "net_wait", error=reason,
+            attempt=attempt, max_attempts=max_attempts, wait_seconds=wait_seconds,
+        )
+        print(
+            f"[net] {now_jst():%H:%M:%S} 全 {len(results)} 種が通信の失敗 → {wait_seconds:g} 秒待って "
+            f"1 件（{probe_dataset}）だけ確かめる（{attempt}/{max_attempts} 回目）",
+            flush=True,
+        )
+        time.sleep(wait_seconds)
+        ok, detail = probe_network(DATASETS[probe_dataset]["url"])
+        if not ok:
+            reason = detail
+            _log_run_event(run_id, "net_probe_fail", error=detail, attempt=attempt)
+            print(f"[net] {now_jst():%H:%M:%S} まだ通らない: {detail}", flush=True)
+            continue
+        _log_run_event(run_id, "net_recovered", attempt=attempt, probe=detail)
+        print(f"[net] {now_jst():%H:%M:%S} 通った（{detail}）→ 全 {len(targets)} 種を取り直す", flush=True)
+        results = run_round(targets, run_id, attempt)
+        reason = _error_summary(results)
+    if attempt and all_network_errors(results):
+        _log_run_event(run_id, "net_giveup", error=reason, attempt=attempt, max_attempts=max_attempts)
+        print(f"[net] {now_jst():%H:%M:%S} {attempt} 回待っても通らない → error のまま終える", flush=True)
+    return results
+
+
+def _env_number(name: str, default, cast):
+    """環境変数を数として読む（空・読めない・負なら既定。試験で待ちを短くする口）。"""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = cast(raw)
+    except ValueError:
+        print(f"WARN: 環境変数 {name}={raw!r} を数として読めないので既定 {default} を使う", file=sys.stderr)
+        return default
+    return value if value >= 0 else default
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="日証金 日次データアーカイバ")
     parser.add_argument(
         "--datasets", nargs="+", choices=sorted(DATASETS),
         help="取得対象データセット（省略時は全件）",
     )
     parser.add_argument("--status", action="store_true", help="直近実行サマリーを表示して終了")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--probe", action="store_true",
+        help="1 件だけ軽く確かめて（HEAD・1 回・何も書かない）結果を表示して終了（通れば 0・通信の失敗なら 1）",
+    )
+    parser.add_argument(
+        "--net-wait-seconds", type=float,
+        default=_env_number("JSF_NET_WAIT_SECONDS", NET_WAIT_SECONDS, float),
+        help=f"全データセットが通信の失敗で落ちた時の待ちの間（秒・既定 {NET_WAIT_SECONDS}・環境変数 JSF_NET_WAIT_SECONDS）",
+    )
+    parser.add_argument(
+        "--net-wait-max", type=int,
+        default=_env_number("JSF_NET_WAIT_MAX", NET_WAIT_MAX, int),
+        help=f"その待ちの最大回数（既定 {NET_WAIT_MAX}＝約 1 時間・0 で待たない・環境変数 JSF_NET_WAIT_MAX）",
+    )
+    args = parser.parse_args(argv)
 
     if args.status:
         print_status()
         return 0
 
     targets = args.datasets or sorted(DATASETS)
-    run_id = uuid.uuid4().hex
-    append_log({
-        "run_id": run_id, "ts": now_jst().isoformat(), "dataset": None,
-        "status": "run_start", "data_date": None, "bytes": None, "file": None, "error": None,
-    })
 
-    results = []
-    for dataset in targets:
-        record = archive_dataset(dataset, run_id)
-        results.append(record)
-        print(
-            f"[{dataset}] status={record['status']} data_date={record['data_date']} "
-            f"file={record['file']} error={record['error']}"
-        )
+    if args.probe:
+        ok, detail = probe_network(DATASETS[targets[0]]["url"])
+        print(f"[probe] {targets[0]} {'通った' if ok else '通信の失敗'}: {detail}")
+        return 0 if ok else 1
+
+    run_id = uuid.uuid4().hex
+    _log_run_event(run_id, "run_start")
+
+    results = run_round(targets, run_id)
+    results = wait_and_retry(
+        targets, run_id, results,
+        wait_seconds=max(0.0, args.net_wait_seconds),
+        max_attempts=max(0, args.net_wait_max),
+    )
 
     if results and all(r["status"] == "error" for r in results):
         return 1
