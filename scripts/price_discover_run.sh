@@ -39,17 +39,29 @@ fi
 before=0
 [ -f "$QUEUE" ] && before=$(wc -l < "$QUEUE" | tr -d ' ')
 
+# 出力を 1 行ごとに out.log へ流しつつ一時ファイルにも残す（2026-12-01: 旧= 変数にためて最後に出す方式で、
+# 11-29 の回が exit=137（外から SIGKILL）で殺された時にログが 1 行も残らなかった）。rc は発見器本体の終了コード。
+# 137 等（128 以上＝シグナル死）の時は docker の状態を残す（誰が殺したかの手がかり）。
+run_discover() {
+  local tmp; tmp=$(mktemp "${TMPDIR:-/tmp}/price_discover.XXXXXX")
+  $DISCOVER_CMD 2>&1 | tee "$tmp"
+  rc=${PIPESTATUS[0]}
+  out=$(cat "$tmp"); rm -f "$tmp"
+  if [ "$rc" -ge 128 ]; then
+    echo "[runner] 発見器がシグナルで終了 rc=${rc} $(date '+%F %T')"
+    docker inspect xstock-vnc --format '[runner] xstock-vnc id={{.Id}} started={{.State.StartedAt}} status={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}}' 2>&1 || true
+  fi
+}
+
 # --- 実行（一時的なネットワーク障害を想定し、失敗時は5分後に1回だけ再試行。ログイン壁も rc=1 なので同じ扱い） ---
 # 出力は画面に流しつつ変数にも持つ（最後の "[window] ... ran=N" 行で「全日スキップ」を見分けるため）
-out=$($DISCOVER_CMD 2>&1); rc=$?
-printf '%s\n' "$out"
+run_discover
 # 打ち直すのは rc=1（1 本も打てなかった）だけ。3=一部の失敗・4=壁と警告の画面・5=守りの札は打ち直さない
 # （打ち直すと @twittora_ の回数が倍になる・P-ENV-335 2026-11-29）
 if [ "$rc" -eq 1 ]; then
   echo "発見器失敗(rc=$rc)。5分待って1回だけ再試行..."
   sleep 300
-  out=$($DISCOVER_CMD 2>&1); rc=$?
-  printf '%s\n' "$out"
+  run_discover
 fi
 
 after=0
