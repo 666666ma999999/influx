@@ -64,4 +64,11 @@ if [ -f "$DEST" ]; then
   mv "$DEST" "$VAULT_RAW/grok-twittora-$TODAY.pre-$STAMP.jsonl.bak" 2>/dev/null || true
 fi
 cp "$SRC" "$DEST" 2>/dev/null || true
+# 2026-12-01 job-doctor: exit 3＝一部の検索だけ失敗（11-30 は 109 語中 11 語・成果物 475 件は書けた）。
+# 成果物が今日の分で中身ありなら、通知（上の notify）と下の1行を残して exit 0 で返し、一覧を止まった扱いにしない。
+# 成果物なし・exit 1/4/5 などは従来どおりそのまま返す。
+if [ "$rc" -eq 3 ] && [ -s "$SRC" ]; then
+  echo "一部失敗（exit 3）だが成果物あり → exit 0 で返す（数は data/x_runs/run_log.jsonl の partial_failed）"
+  exit 0
+fi
 exit $rc
