@@ -21,14 +21,19 @@ python3 で直接実行するため）。
 ＝約 1 時間）待ち、最初に落ちたデータセットの URL を 1 回だけ軽く確かめ（HEAD）、通れば落ちたものだけを
 取り直す（取れたものはもう一度取らない・結果はデータセットごとに最新に置き換える）。取り直しの後もまだ
 落ちているものが全部通信の失敗なら、残りの回数で待ちを続ける（その時も落ちているものだけ取り直す）。
-落ちたものに通信以外の失敗（404・形の変更・保存の失敗）が 1 つでも混ざる回は今までどおり待たない。
+落ちたものに通信以外の失敗（404・形の変更・保存の失敗）が 1 つでも混ざる回は今までどおり待たない
+（取り直しで通信以外の失敗に変わった時も、そこで待ちをやめる）。
 Mac の通信が切れた晩の取り損ねで翌朝の点検（kpi_clock_sla.py）が FAIL になった 7 回（2026-07〜12・
-4 種とも落ちた 4 回・始まって約 60 秒の切れで最初の meigara だけ落ちた 3 回）を防ぐため。取り先は同じ
-URL を上書きするが、困るのは主に翌朝の点検の不合格の知らせ（その晩の版が次の回と違う日もある）。
+4 種とも落ちた 4 回・最初の meigara だけ落ちた 3 回）を防ぐため。meigara だけの 3 回のうち 2 回（07-20・
+11-05）は始まって 60〜90 秒の切れ。08-20 は予定より 13 分遅れの 19:43 に始まり、meigara の 4 回の試行が
+22:09 まで続いて通らなかった（次の seigenichiran は取れたが終わったのは 23:26。Mac の眠りの見込み＝記録の
+時刻の空きからの推定）。
+取り先は同じ URL を上書きするが、困るのは主に翌朝の点検の不合格の知らせ（その晩の版が次の回と違う日もある）。
 待ちと取り直しは archive_log.jsonl に dataset=None の行（net_wait / net_probe_fail / net_recovered /
-net_giveup・net_wait には落ちたものの名前の並び "failed"）と、取り直しの行の "round"（何回目の待ちの
-後か）で残る。点検は dataset=None の行を数えず、同じ run_id の中ではデータセットごとに最後の行を見る
-＝取り直しが通れば点検も通る。
+net_giveup / net_stop）と、取り直しの行の "round"（何回目の待ちの後か）で残る。net_giveup は上限の回数まで
+通らなかった時、net_stop は取り直しで通信以外の失敗に変わって待ちをやめた時（理由は "error"）。net_wait・
+net_giveup・net_stop には、その時に落ちているものの名前の並び "failed" を入れる。点検は dataset=None の行を
+数えず、同じ run_id の中ではデータセットごとに最後の行を見る＝取り直しが通れば点検も通る。
 
 Usage:
     python3 scripts/jsf_daily_archive.py                     # 全データセット取得
@@ -475,8 +480,9 @@ def wait_and_retry(
     その回で最初に落ちたもの）の URL を 1 回だけ確かめる → 通れば落ちているものだけを取り直し、結果は
     データセットごとに最新に置き換える（取れたものはもう一度取らない＝取り先への要求を増やさない）。
     取り直しの後もまだ落ちているものが全部通信の失敗なら、残りの回数で待ちを続ける。max_attempts 回で
-    打ち切り、最後の結果をそのまま返す（落ちたものは error のまま・終了コードは main の決まりのまま）。
-    落ちたものが無い・通信以外の失敗を含む結果では待たない（results をそのまま返す）。
+    打ち切り（net_giveup）、最後の結果をそのまま返す（落ちたものは error のまま・終了コードは main の決まりのまま）。
+    取り直しで通信以外の失敗（404 など）に変わったら、そこで待ちをやめる（net_stop・理由と落ちているものの名前つき）。
+    落ちたものが無い・通信以外の失敗を含む結果では待たない（results をそのまま返す・行も残さない）。
     """
     results = list(results)
     attempt = 0
@@ -508,12 +514,22 @@ def wait_and_retry(
         for i, record in zip(failed_idx, run_round(failed, run_id, attempt)):
             results[i] = record
         reason = _error_summary(results)
+    still = [r["dataset"] for r in results if r.get("status") == "error"]
     if attempt and failures_all_network(results):
-        still = [r["dataset"] for r in results if r.get("status") == "error"]
-        _log_run_event(run_id, "net_giveup", error=reason, attempt=attempt, max_attempts=max_attempts)
+        _log_run_event(run_id, "net_giveup", error=reason, attempt=attempt, max_attempts=max_attempts, failed=still)
         print(
             f"[net] {now_jst():%H:%M:%S} {attempt} 回待っても通らない → 落ちた {len(still)} 種"
             f"（{'・'.join(still)}）は error のまま終える",
+            flush=True,
+        )
+    elif attempt and still:
+        # 取り直しで通信以外の失敗（404 など）に変わった＝待っても直らないので、ここで待ちをやめる
+        other = [r for r in results if r.get("status") == "error" and r.get("error_kind") != "network"]
+        stop_reason = _error_summary(other)
+        _log_run_event(run_id, "net_stop", error=stop_reason, attempt=attempt, max_attempts=max_attempts, failed=still)
+        print(
+            f"[net] {now_jst():%H:%M:%S} {attempt} 回目の取り直しで {'・'.join(r['dataset'] for r in other)} が"
+            f"通信以外の失敗（{stop_reason}）→ 待ちをやめ、落ちた {len(still)} 種（{'・'.join(still)}）は error のまま終える",
             flush=True,
         )
     return results
