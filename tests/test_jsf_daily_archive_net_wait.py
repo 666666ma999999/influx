@@ -384,6 +384,46 @@ class NetWaitTest(unittest.TestCase):
         self.assertEqual(self.net_rows("net_stop")[0]["failed"], ["shina", "zandaka"])
         self.assertFalse(kpi_clock_sla.check_archive_log(NEXT_MORNING).ok)
 
+    def test_e_all_fail_retry_mixed_404_and_network_stops(self):
+        """(e) 4 種とも通信の失敗 → 確かめが通り、取り直しで 2 種（meigara・seigenichiran）取れ、shina は 404 に変わり、
+        zandaka はまだ通信の失敗 → 待ちをやめる。net_stop の failed は落ちている 2 種（shina・zandaka）全部、
+        理由（error）と画面の名前は 404 の shina だけ（通信の失敗の zandaka を混ぜない）。終了 0・点検は FAIL のまま。
+        （2026-12-02 bacfe4b の読み直しで、この混ざる形だけ試験が無く、壊した版 3 つが通った）"""
+        net = FakeNet(
+            head_ok=[True, True], offline_until={"meigara": 1, "seigenichiran": 1, "shina": 99, "zandaka": 99},
+            http404_after={"shina": 1},
+        )
+        rc = self.run_main(net, "--net-wait-seconds", "0")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events(), ["net_wait", "net_recovered", "net_stop"])
+        self.assertEqual(net.heads(), ["meigara"])
+        last = self.last_by_dataset()
+        self.assertEqual((last["shina"]["status"], last["shina"]["error_kind"]), ("error", "other"))
+        self.assertEqual((last["zandaka"]["status"], last["zandaka"]["error_kind"]), ("error", "network"))
+        stop = self.net_rows("net_stop")
+        self.assertEqual(len(stop), 1)
+        self.assertEqual(stop[0]["failed"], ["shina", "zandaka"])
+        self.assertIn("404", stop[0]["error"])
+        self.assertNotIn("Errno 8", stop[0]["error"])
+        self.assertIn("1 回目の取り直しで shina が通信以外の失敗", self.stdout)
+        self.assertNotIn("取り直しで zandaka が", self.stdout)
+        self.assertIn("落ちた 2 種（shina・zandaka）", self.stdout)
+        self.assertFalse(kpi_clock_sla.check_archive_log(NEXT_MORNING).ok)
+
+    def test_e_last_round_partial_recover_gives_up_with_still_failed(self):
+        """(e) 待ちの上限 1 回で、4 種とも通信の失敗 → 確かめが通り、取り直しで 2 種取れ、2 種（shina・zandaka）はまだ通信の失敗
+        → 上限に達して諦める。net_giveup の failed は、その回の始めの 4 種ではなく、まだ落ちている 2 種だけ。
+        （2026-12-02 bacfe4b の読み直しで、最後の回の始めの並びを書く壊した版が試験を全部通った）"""
+        net = FakeNet(head_ok=[True], offline_until={"meigara": 1, "seigenichiran": 1, "shina": 99, "zandaka": 99})
+        rc = self.run_main(net, "--net-wait-seconds", "0", "--net-wait-max", "1")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.net_events()[-1], "net_giveup")
+        giveup = self.net_rows("net_giveup")
+        self.assertEqual(len(giveup), 1)
+        self.assertEqual(giveup[0]["failed"], ["shina", "zandaka"])
+        self.assertIn("落ちた 2 種（shina・zandaka）", self.stdout)
+        self.assertFalse(kpi_clock_sla.check_archive_log(NEXT_MORNING).ok)
+
     def test_e_all_fail_retry_all_404_exits_1(self):
         """(e) 4 種とも通信の失敗 → 確かめが通り、取り直しで 4 種とも 404 に変わる → 待ちをやめる（net_stop に 4 種）。
         全部 error なので今までどおり終了 1。"""
