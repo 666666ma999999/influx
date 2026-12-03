@@ -119,6 +119,7 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
         context = browser.new_context(**build_context_kwargs())
         context.add_cookies(cookies)
         page = context.new_page()
+        failed_qs: list[str] = []
         for i, q in enumerate(DISCOVER_QUERIES):
             try:
                 rows = xs.collect_query(page, q, day, next_day, MIN_FAVES, PER_QUERY, lang="ja")
@@ -140,7 +141,9 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
                     REC.fail(q, str(exc))
                 break
             except Exception as exc:  # noqa: BLE001  クエリ単位fail-soft
-                stats["errors"].append(f"{q}: {type(exc).__name__}")
+                # 型の名前だけでは原因が追えない（12-02 回の 3 語が Error だけだった）ので中身の先頭も残す
+                stats["errors"].append(f"{q}: {type(exc).__name__}: {str(exc)[:120]}")
+                failed_qs.append(q)
                 if REC is not None:
                     REC.fail(q, f"{type(exc).__name__}: {str(exc)[:80]}")
                 time.sleep(random.uniform(5.0, 10.0))
@@ -152,6 +155,31 @@ def collect_posts(day: str) -> tuple[list[dict], dict]:
                     REC.add_cut("per_query", 1)
             all_rows.extend(rows)
             if i < len(DISCOVER_QUERIES) - 1:
+                time.sleep(random.uniform(20.0, 40.0))
+        else:
+            # 壁・警告で中断していない時だけ、失敗した語を 1 語につき 1 回だけ取り直す
+            # （X への打ち直しを抑える方針＝2 回目の失敗は errors に残して rc=3 のまま・取り直しの再取り直しはしない）
+            if failed_qs:
+                time.sleep(random.uniform(30.0, 60.0))
+            for q in failed_qs:
+                try:
+                    rows = xs.collect_query(page, q, day, next_day, MIN_FAVES, PER_QUERY, lang="ja")
+                except (LoginWallError, guard.XAccountDanger) as exc:
+                    print(f"✗ 取り直しで壁・警告: {exc}", file=sys.stderr)
+                    stats["login_wall"] = True
+                    if isinstance(exc, guard.XAccountDanger):
+                        stats["guard"] = exc.kind
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    stats["errors"] = [e for e in stats["errors"] if not e.startswith(f"{q}: ")]
+                    stats["errors"].append(f"{q}: {type(exc).__name__}: {str(exc)[:120]} (取り直しも失敗)")
+                    time.sleep(random.uniform(5.0, 10.0))
+                    continue
+                stats["errors"] = [e for e in stats["errors"] if not e.startswith(f"{q}: ")]
+                stats["per_query"][q] = len(rows)
+                if REC is not None:
+                    REC.ok(q, len(rows), zero_confirmed=xs.LAST_QUERY["zero_confirmed"])
+                all_rows.extend(rows)
                 time.sleep(random.uniform(20.0, 40.0))
     finally:
         for closer in (context, browser):
